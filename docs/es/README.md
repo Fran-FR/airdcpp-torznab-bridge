@@ -88,6 +88,7 @@ Si `SAVE_PATH` no coincide con la ruta visible en Arr, crea un Remote Path Mappi
 - `PUBLIC_URL`: URL del bridge usada en enlaces de descarga.
 - `AIRDCPP_WEB_URL`: activa enlaces navegables a carpetas de AirDC++.
 - `MUSIC_ENABLED`, `MUSIC_INSPECT_MAX`: búsquedas de álbumes para Lidarr (desactivadas por defecto).
+- `COMPLETED_SEEDING`: con `false` (predeterminado) las descargas terminadas se anuncian como `pausedUP` con el ratio alcanzado, y Arr puede **moverlas** y retirarlas; con `true`, como `uploading`, y Arr copia o crea enlaces duros y las deja en AirDC++ (siguen compartidas).
 - `ALLOW_FILE_DELETE`: permite borrar datos solo cuando Arr lo solicita expresamente; predeterminado `false`.
 - `ALLOW_INSECURE`: desactiva la autenticación; úsalo solo para pruebas en redes aisladas.
 
