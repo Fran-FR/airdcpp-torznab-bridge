@@ -27,7 +27,7 @@ _APOSTROPHE_RE = re.compile(r"['’`]")
 _DOTTED_ACRONYM_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]\.){2,}(?![A-Za-z0-9])")
 _LEADING_BRACKET_PREFIX_RE = re.compile(r"^(?:\s*\[[^\]]*\]\s*(?:[-–—.]+\s*)?)+")
 _LEADING_TRACK_NUM_RE = re.compile(r"^\s*\d{1,2}\s*[.)-]?\s+")
-_EXTERNAL_ID_TAG_RE = re.compile(r"\s*[\[{]\s*(?:tmdb|tvdb|imdb)(?:id)?\s*[-=:]\s*(?:tt\d+|\d+)\s*[\]}]", re.I)
+_EXTERNAL_ID_TAG_RE = re.compile(r"\s*[\[{(]\s*(?:tmdb|tvdb|imdb)(?:id)?\s*[-=:]\s*(?:tt\d+|\d+)\s*[\]})]", re.I)
 _ARR_SPANISH_TOKEN_RE = re.compile(r"\b(?:spanish|castellano|espa[nñ]ol)\b", re.I)
 _EXPLICIT_RES_RE = re.compile(r"\b(?:2160|1080|720|576|480)[pi]\b", re.I)
 _MOVIE_EDITION_BEFORE_YEAR_RE = re.compile(
