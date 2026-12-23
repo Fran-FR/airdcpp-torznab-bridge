@@ -1,3 +1,4 @@
+import asyncio
 from typing import Any, cast
 
 import httpx
@@ -1037,3 +1038,35 @@ async def test_search_stops_when_time_budget_would_be_exceeded(monkeypatch):
     )
     await service.search(None, "2000", None, "1", None, None, None)
     assert len(searched) == 2
+
+
+async def test_simultaneous_searches_answer_within_the_time_budget():
+    slot = asyncio.Semaphore(1)
+    finished: list[str] = []
+
+    class Metadata:
+        async def details(self, query, *args):
+            return MediaMetadata([query], year="2020")
+
+    class AirDC:
+        async def search(self, variants, season, extensions, folder_filter=None):
+            async with slot:
+                await asyncio.sleep(0.05)
+                finished.extend(variants)
+                return []
+
+    class Repository:
+        async def save_releases(self, results):
+            pass
+
+    settings = Settings(testing=True).model_copy(update={"search_time_budget": 0.12, "search_max_variants": 1})
+    service = SearchService(
+        cast(Any, AirDC()), cast(Any, Metadata()), cast(Any, Repository()), AsyncTTLCache(60, 1, 50), settings
+    )
+    started = asyncio.get_running_loop().time()
+    names = [f"Pelicula distinta {word}" for word in ("alfa", "beta", "gamma", "delta", "epsilon", "zeta")]
+    results = await asyncio.gather(*(service.search(name, "2000", None, None, None, None, None) for name in names))
+    assert results == [[]] * len(names)
+    assert asyncio.get_running_loop().time() - started < 0.25
+    assert len(finished) == 2
+    assert not slot.locked()

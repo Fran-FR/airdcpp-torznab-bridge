@@ -16,6 +16,7 @@ Flujo:
 import asyncio
 import hashlib
 import logging
+import time
 
 from app.config import Settings
 from app.models import SearchResult
@@ -161,8 +162,18 @@ class MusicSearchService:
 
         async def perform() -> list[SearchResult]:
             accepted: dict[tuple[str, str], tuple[int, dict]] = {}
+            started = time.monotonic()
             for position, variant in enumerate(selected, start=1):
-                raw = await self.airdcpp.search_directories(variant)
+                try:
+                    async with asyncio.timeout(self.settings.search_time_budget - (time.monotonic() - started)):
+                        raw = await self.airdcpp.search_directories(variant)
+                except TimeoutError:
+                    logger.warning(
+                        "Búsqueda de música saturada: query=%r sin terminar en %.0fs; se devuelve lo encontrado",
+                        variant,
+                        self.settings.search_time_budget,
+                    )
+                    break
                 scored = self.filter_and_score(raw, query, artist, album)
                 for score, item in scored:
                     location = self._location(item)

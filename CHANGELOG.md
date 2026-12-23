@@ -13,7 +13,7 @@ All notable changes are documented here. This project follows semantic versionin
 
 ### Changed
 
-- `SEARCH_TIME_BUDGET` (85 s by default) stops searching further title variants when the hubs keep each search queued, so the request ends before the Arr apps time out.
+- `SEARCH_TIME_BUDGET` (85 s by default) stops searching further title variants when the hubs keep each search queued, so the request ends before the Arr apps time out. The limit includes the wait for a free search slot: with many simultaneous requests, one that cannot finish in time leaves the queue and returns what it has, instead of making Sonarr or Radarr disable the indexer.
 - The log lists a sample of the discarded names, with the reason and the shared date.
 
 ## [2.2.1] - 2026-12-23

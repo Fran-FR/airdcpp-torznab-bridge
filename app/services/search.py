@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 import time
@@ -157,15 +158,23 @@ class SearchService:
             collected: dict[str, tuple[int, str, SearchResult]] = {}
             started = previous_end = time.monotonic()
             for position, variant in enumerate(selected_variants, start=1):
-                if folder_filter is not None:
-                    raw = await self.airdcpp.search(
-                        [variant],
-                        season if episode is None else None,
-                        VIDEO_EXTENSIONS,
-                        folder_filter=folder_filter,
+                search_season = season if episode is None else None
+                options = {"folder_filter": folder_filter} if folder_filter is not None else {}
+                # El límite incluye la espera del turno: con muchas búsquedas a la vez, una petición que ya no va a
+                # llegar a tiempo se retira de la cola en vez de ocuparla cuando nadie espera su respuesta.
+                try:
+                    async with asyncio.timeout(self.settings.search_time_budget - (time.monotonic() - started)):
+                        raw = await self.airdcpp.search([variant], search_season, VIDEO_EXTENSIONS, **options)
+                except TimeoutError:
+                    logger.warning(
+                        "Búsqueda saturada: variante %d/%d query=%r sin terminar en %.0fs; se devuelven %d",
+                        position,
+                        len(selected_variants),
+                        variant,
+                        self.settings.search_time_budget,
+                        len(collected),
                     )
-                else:
-                    raw = await self.airdcpp.search([variant], season if episode is None else None, VIDEO_EXTENSIONS)
+                    break
                 scored = self._filter_and_score(
                     raw,
                     titles,
