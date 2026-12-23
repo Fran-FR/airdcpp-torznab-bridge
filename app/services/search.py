@@ -31,7 +31,7 @@ _YEAR_TOKEN_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _BRACKETED_YEAR_RE = re.compile(r"[\[(]((?:19|20)\d{2})[\])]")
 _WORD_SPAN_RE = re.compile(r"[^\W_]+")
 _LEADING_BRACKET_PREFIX_RE = re.compile(r"^(?:\s*\[[^\]]*\]\s*(?:[-–—.]+\s*)?)+")
-_EXTERNAL_ID_TAG_RE = re.compile(r"[\[{]\s*(tmdb|tvdb|imdb)\s*[-=:]\s*(tt\d+|\d+)\s*[\]}]", re.I)
+_EXTERNAL_ID_TAG_RE = re.compile(r"[\[{(]\s*(tmdb|tvdb|imdb)(?:id)?\s*[-=:]\s*(tt\d+|\d+)\s*[\]})]", re.I)
 _EXTRAS_RE = re.compile(
     r"\b(?:extras?|bonus|featurettes?|making[ ._-]+of|behind[ ._-]+the[ ._-]+scenes"
     r"|deleted[ ._-]+scenes|trailer|sample)\b",
@@ -85,6 +85,9 @@ _LANGUAGE_NAMES = {
     "ko": "Korean",
     "zh": "Chinese",
 }
+# Con tres o más palabras el título completo identifica la película aunque el nombre no lleve año.
+_MIN_WORDS_WITHOUT_YEAR = 3
+_REJECTED_SAMPLE = 10
 logger = logging.getLogger(__name__)
 
 
@@ -284,10 +287,39 @@ class SearchService:
         return full_aliases, phrases
 
     @staticmethod
-    def _tv_year_conflicts(name: str, tv_first_air_year: str | None, season: int | None) -> bool:
+    def _year_after_title(name: str, phrases: list[tuple[list[str], bool]]) -> int | None:
+        """Año pegado al título sin paréntesis ("Genesis.2021.S01"), sin confundirlo con el propio título ("1923")."""
+        words = _WORD_SPAN_RE.findall(SearchService._strip_leading_bracket_prefix(strip_diacritics(name).lower()))
+        length = max((len(phrase) for phrase, _ in phrases if words[: len(phrase)] == phrase), default=0)
+        if length and length < len(words) and _YEAR_TOKEN_RE.fullmatch(words[length]):
+            return int(words[length])
+        return None
+
+    @staticmethod
+    def _tv_root_conflicts(
+        name: str, phrases: list[tuple[list[str], bool]], tv_first_air_year: str | None, id_matched: bool
+    ) -> bool:
+        """La raíz sola no identifica una serie: "CSI S01" no es "CSI: Miami" salvo que el año o el ID lo confirmen."""
+        if id_matched:
+            return False
+        words = _WORD_SPAN_RE.findall(SearchService._strip_leading_bracket_prefix(strip_diacritics(name).lower()))
+        if any(words[i : i + len(phrase)] == phrase for phrase, is_full in phrases if is_full for i in (0, 1)):
+            return False
+        return not tv_first_air_year or tv_first_air_year not in words
+
+    @staticmethod
+    def _tv_year_conflicts(
+        name: str,
+        tv_first_air_year: str | None,
+        season: int | None,
+        phrases: list[tuple[list[str], bool]] | None = None,
+    ) -> bool:
         if not tv_first_air_year or not tv_first_air_year.isdigit():
             return False
         first_year = int(tv_first_air_year)
+        title_year = SearchService._year_after_title(name, phrases or [])
+        if title_year is not None and not first_year - 1 <= title_year <= first_year + 2:
+            return True
         season_match = SEASON_RE.search(name)
         season_pos = season_match.start() if season_match else len(name)
         for y_match in _BRACKETED_YEAR_RE.finditer(name):
@@ -349,7 +381,9 @@ class SearchService:
             conflict, id_matched = SearchService._check_external_ids(f"{name} {path}", expected_ids)
             if conflict:
                 return False
-            if SearchService._tv_year_conflicts(name, tv_first_air_year, season):
+            if SearchService._tv_year_conflicts(name, tv_first_air_year, season, phrases):
+                return False
+            if SearchService._tv_root_conflicts(name, phrases, tv_first_air_year, id_matched):
                 return False
             published_at = max(0, int(float(item.get("time", 0) or 0)))
             if SearchService._tv_date_conflicts(name, published_at, id_matched, metadata, season, None):
@@ -441,19 +475,28 @@ class SearchService:
             "extras": 0,
         }
 
+        samples: dict[str, list[str]] = {}
+
+        def reject(reason: str, result: SearchResult) -> None:
+            rejected[reason] += 1
+            sample = samples.setdefault(reason, [])
+            if len(sample) < _REJECTED_SAMPLE:
+                shared = datetime.fromtimestamp(result.published_at, UTC).date() if result.published_at else "sin fecha"
+                sample.append(f"{result.name} ({shared})")
+
         for result in results:
             if result.item_type not in {"file", "directory", "bundle"}:
-                rejected["type"] += 1
+                reject("type", result)
                 continue
             if result.size < MIN_VIDEO_SIZE:
-                rejected["size"] += 1
+                reject("size", result)
                 continue
             if (
                 media_type == "movie"
                 and result.item_type in {"directory", "bundle"}
                 and result.size < MIN_MOVIE_DIRECTORY_SIZE
             ):
-                rejected["size"] += 1
+                reject("size", result)
                 continue
             if (
                 media_type == "tv"
@@ -462,20 +505,20 @@ class SearchService:
                 and result.item_type in {"directory", "bundle"}
                 and result.size < MIN_SEASON_DIRECTORY_SIZE
             ):
-                rejected["size"] += 1
+                reject("size", result)
                 continue
             if result.item_type in {"directory", "bundle"} and _AUDIO_RELEASE_RE.search(result.name):
-                rejected["extras"] += 1
+                reject("extras", result)
                 continue
             if season != 0 and _EXTRAS_RE.search(result.name):
-                rejected["extras"] += 1
+                reject("extras", result)
                 continue
             if expected_ids:
                 id_conflict, id_matched = SearchService._check_external_ids(
                     f"{result.name} {result.source_path or ''}", expected_ids
                 )
                 if id_conflict:
-                    rejected["external_id"] += 1
+                    reject("external_id", result)
                     continue
             else:
                 id_matched = False
@@ -571,33 +614,47 @@ class SearchService:
             # Los títulos deben aparecer como palabras completas al principio (tras quitar
             # prefijos [Grupo/Ciclo]) y cerrados por bloque (...)/[...], año o etiqueta técnica.
             if not has_boundary_match or best_position is None or best_position > 1:
-                rejected["title"] += 1
+                reject("title", result)
                 continue
             if year:
                 year_ok = year in full_words
                 if not year_ok and result.item_type == "file" and result.source_path:
                     parent = result.source_path.replace("\\", "/").rstrip("/").rsplit("/", 1)[0].rsplit("/", 1)[-1]
                     year_ok = year in normalize_text(parent).split()
+                if not year_ok and id_matched:
+                    year_ok = True
+                if not year_ok and has_full_match:
+                    # Sin ningún año en el nombre no hay conflicto; solo se acepta si el título es largo.
+                    rest = words[best_position:]
+                    title_len = max((len(p) for p, is_full in phrases if is_full and p == rest[: len(p)]), default=0)
+                    other_words = rest[title_len:]
+                    has_other_year = any(_YEAR_TOKEN_RE.fullmatch(word) for word in other_words)
+                    year_ok = title_len >= _MIN_WORDS_WITHOUT_YEAR and not has_other_year
                 if not year_ok:
-                    rejected["year"] += 1
+                    reject("year", result)
                     continue
-            if SearchService._tv_year_conflicts(result.name, tv_first_air_year, season):
-                rejected["year"] += 1
+            if media_type == "tv" and SearchService._tv_root_conflicts(
+                result.name, phrases, tv_first_air_year, id_matched
+            ):
+                reject("title", result)
+                continue
+            if SearchService._tv_year_conflicts(result.name, tv_first_air_year, season, phrases):
+                reject("year", result)
                 continue
             if media_type == "tv" and SearchService._tv_date_conflicts(
                 result.name, result.published_at, id_matched, metadata, season, episode
             ):
-                rejected["year"] += 1
+                reject("year", result)
                 continue
             if incompatible_number:
-                rejected["sequel"] += 1
+                reject("sequel", result)
                 continue
             if season is not None and episode is not None:
                 markers = episode_markers(result.name)
                 compact = "".join(full_words)
                 ep_ok = (season, episode) in markers or any(pattern in compact for pattern in episode_patterns)
                 if not ep_ok:
-                    rejected["episode"] += 1
+                    reject("episode", result)
                     continue
             score = 100 - best_position * 10
             if has_full_match:
@@ -612,6 +669,8 @@ class SearchService:
                 score += 2
             accepted.append((score, normalized_name, result))
 
+        for reason, sample in samples.items():
+            logger.info("Descartes motivo=%s total=%d muestra=%r", reason, rejected[reason], sample)
         logger.info("Filtro de relevancia: raw=%d aceptados=%d descartados=%s", len(results), len(accepted), rejected)
         return accepted
 

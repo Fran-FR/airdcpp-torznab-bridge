@@ -2,6 +2,19 @@
 
 All notable changes are documented here. This project follows semantic versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- TV results whose premiere year follows the title without brackets (`Genesis.2021.S01`) are rejected when it belongs to another series, instead of being renamed to the requested one.
+- The root of a series title alone no longer matches (`CSI S01` for `CSI: Miami`) unless the year or an external ID confirms it.
+- Movies without the release year are accepted when they carry the requested ID, or when the full title has three or more words and the name has no other year.
+- External ID tags are also read in parentheses and as `tmdbid-`/`tvdbid-`/`imdbid-`.
+
+### Changed
+
+- The log lists a sample of the discarded names, with the reason and the shared date.
+
 ## [2.2.1] - 2026-12-23
 
 ### Fixed

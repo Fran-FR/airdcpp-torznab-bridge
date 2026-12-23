@@ -960,3 +960,50 @@ async def test_homonymous_tv_series_do_not_collide_in_cache():
     assert [r.release_id for r in r_1980] == ["old"]
     assert [r.release_id for r in r_2024] == ["new"]
     assert air.calls == 2
+
+
+def _accepted(names, titles, year=None, season=None, media_type="movie", first_air=None, expected=None):
+    results = [
+        SearchResult(release_id=name, name=name, size=8 * 1024**3, item_type="file", tth=name, published_at=1797000000)
+        for name in names
+    ]
+    ranked = SearchService._filter_and_rank(
+        results, titles, year, season, None, media_type, tv_first_air_year=first_air, expected_ids=expected
+    )
+    return {result.release_id for result in ranked}
+
+
+def test_tv_year_without_brackets_rejects_homonymous_series():
+    names = ["Genesis.2021.S01.1080p", "Genesis.2026.S01.1080p", "Genesis S01 1080p"]
+    assert _accepted(names, ["Genesis"], season=1, media_type="tv", first_air="2026") == set(names[1:])
+    names = ["1923 S01 1080p", "1923.2022.S01.1080p"]
+    assert _accepted(names, ["1923"], season=1, media_type="tv", first_air="2022") == set(names)
+
+
+def test_tv_title_root_needs_year_or_id():
+    names = ["CSI S01", "CSI (2000) S01", "CSI Miami S01", "CSI (2002) S01", "CSI {tvdb-78310} S01"]
+    accepted = _accepted(
+        names, ["CSI: Miami"], season=1, media_type="tv", first_air="2002", expected={"tvdb": "78310"}
+    )
+    assert accepted == set(names[2:])
+    folder_filter = SearchService._season_folder_filter(["CSI: Miami"], "2002", {"tvdb": "78310"}, 1)
+    assert [folder_filter({"name": name}) for name in names] == [False, False, True, True, True]
+
+
+def test_movie_without_year_needs_id_or_long_title():
+    names = [
+        "Wonder Woman 1984.mkv",
+        "Wonder Woman 1984 {tmdb-464052}.mkv",
+        "Wonder Woman 1984 (2021).mkv",
+        "Wonder Woman 1984 (2020) (tmdb-999).mkv",
+        "Wonder Woman 1984 (2020) {tmdbid-999}.mkv",
+    ]
+    assert _accepted(names, ["Wonder Woman 1984"], "2020", expected={"tmdb": "464052"}) == set(names[:2])
+    names = ["The Matrix.mkv", "The Matrix (1999).mkv", "The Matrix {tmdbid-603}.mkv"]
+    assert _accepted(names, ["The Matrix"], "1999", expected={"tmdb": "603"}) == set(names[1:])
+
+
+def test_discarded_names_are_logged(caplog):
+    with caplog.at_level("INFO", logger="app.services.search"):
+        _accepted(["Genesis.2021.S01.1080p"], ["Genesis"], season=1, media_type="tv", first_air="2026")
+    assert "motivo=year total=1 muestra=['Genesis.2021.S01.1080p (2026-12-11)']" in caplog.text
