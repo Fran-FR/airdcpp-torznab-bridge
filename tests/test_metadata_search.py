@@ -1007,3 +1007,33 @@ def test_discarded_names_are_logged(caplog):
     with caplog.at_level("INFO", logger="app.services.search"):
         _accepted(["Genesis.2021.S01.1080p"], ["Genesis"], season=1, media_type="tv", first_air="2026")
     assert "motivo=year total=1 muestra=['Genesis.2021.S01.1080p (2026-12-11)']" in caplog.text
+
+
+async def test_search_stops_when_time_budget_would_be_exceeded(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr("app.services.search.time.monotonic", lambda: clock[0])
+    searched: list[str] = []
+
+    class Metadata:
+        async def details(self, *args):
+            return MediaMetadata(["Uno del todo", "Dos del todo", "Tres del todo", "Cuatro del todo"], year="2020")
+
+    class AirDC:
+        async def search(self, variants, season, extensions, folder_filter=None):
+            searched.extend(variants)
+            clock[0] += 30
+            return []
+
+    class Repository:
+        async def save_releases(self, results):
+            pass
+
+    class Cache:
+        async def get_or_create(self, key, factory):
+            return await factory()
+
+    service = SearchService(
+        cast(Any, AirDC()), cast(Any, Metadata()), cast(Any, Repository()), cast(Any, Cache()), Settings(testing=True)
+    )
+    await service.search(None, "2000", None, "1", None, None, None)
+    assert len(searched) == 2

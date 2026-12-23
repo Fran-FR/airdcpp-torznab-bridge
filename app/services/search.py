@@ -1,5 +1,6 @@
 import logging
 import re
+import time
 from datetime import UTC, datetime
 
 from app.config import Settings
@@ -154,6 +155,7 @@ class SearchService:
 
         async def perform() -> list[SearchResult]:
             collected: dict[str, tuple[int, str, SearchResult]] = {}
+            started = previous_end = time.monotonic()
             for position, variant in enumerate(selected_variants, start=1):
                 if folder_filter is not None:
                     raw = await self.airdcpp.search(
@@ -194,6 +196,19 @@ class SearchService:
                     "detener" if enough else "continuar",
                 )
                 if enough:
+                    break
+                # Con los hubs en cola cada variante puede tardar 40 s: mejor devolver lo que ya hay que agotar
+                # el tiempo de espera de Radarr/Sonarr y que marquen el indexador como caído.
+                now = time.monotonic()
+                elapsed, last = now - started, now - previous_end
+                previous_end = now
+                if position < len(selected_variants) and elapsed + last > self.settings.search_time_budget:
+                    logger.info(
+                        "Tiempo agotado: %.0fs en %d/%d variantes; se devuelve lo encontrado",
+                        elapsed,
+                        position,
+                        len(selected_variants),
+                    )
                     break
             ranked_entries = sorted(collected.values(), key=lambda item: (-item[0], item[1], -item[2].size))
             filtered_results = [entry[2] for entry in ranked_entries]

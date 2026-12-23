@@ -110,6 +110,7 @@ If containers share a Docker network, use the service name and internal port ins
 | `SEARCH_CACHE_SIZE` | no | `256` | Maximum cached searches |
 | `SEARCH_MIN_ACCEPTED_RESULTS` | no | `5` | Result count before stopping variant expansion |
 | `SEARCH_MAX_VARIANTS` | no | `4` | Maximum title variants per request |
+| `SEARCH_TIME_BUDGET` | no | `85` | Seconds after which no further title variant is searched (the Arr apps give up at 100 s) |
 | `SEARCH_MAX_RESULTS` | no | `1000` | Maximum AirDC++ results read |
 | `SEASON_INSPECT_MAX` | no | `10` | Ambiguous folders inspected per season search (0–200) |
 | `SEASON_INSPECT_TIMEOUT` | no | `5` | File-list inspection timeout in seconds (1–120) |
