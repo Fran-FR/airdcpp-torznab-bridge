@@ -67,7 +67,7 @@ async def test_search_service_persists_results_and_uses_cache():
     class AirDC:
         calls = 0
 
-        async def search(self, variants, season, extensions, folder_filter=None):
+        async def search(self, variants, season, extensions, folder_filter=None, quiet=None):
             self.calls += 1
             return [
                 SearchResult(
@@ -122,7 +122,7 @@ async def test_single_episode_search_falls_back_to_1x01_format():
         def __init__(self):
             self.queries: list[str] = []
 
-        async def search(self, variants, season, extensions, folder_filter=None):
+        async def search(self, variants, season, extensions, folder_filter=None, quiet=None):
             self.queries.append(variants[0])
             if variants[0].endswith("1x01"):
                 return [
@@ -264,7 +264,7 @@ async def test_adaptive_search_uses_short_title_and_rejects_small_movie_director
     class AirDC:
         variants = []
 
-        async def search(self, variants, season, extensions, folder_filter=None):
+        async def search(self, variants, season, extensions, folder_filter=None, quiet=None):
             variant = variants[0]
             self.variants.append(variant)
             assert variant == "Atlantis 2001"
@@ -575,7 +575,7 @@ async def test_tv_query_with_year_does_not_require_year_in_release_name():
             return MediaMetadata(["Shōgun", "Shogun 2024"], "Shōgun", "Shōgun", "en", "2024", "126308")
 
     class AirDC:
-        async def search(self, variants, season, extensions, folder_filter=None):
+        async def search(self, variants, season, extensions, folder_filter=None, quiet=None):
             return [
                 SearchResult(release_id="new", name="Shogun.S01.2160p.WEB-DL", size=60 * gib, item_type="directory"),
                 SearchResult(release_id="old", name="Shogun (1980) S01", size=5 * gib, item_type="bundle"),
@@ -937,7 +937,7 @@ async def test_homonymous_tv_series_do_not_collide_in_cache():
     class AirDC:
         calls = 0
 
-        async def search(self, variants, season, extensions, folder_filter=None):
+        async def search(self, variants, season, extensions, folder_filter=None, quiet=None):
             self.calls += 1
             return [
                 SearchResult(release_id="old", name="Shogun (1980) S01 720p", size=5 * gib, item_type="bundle"),
@@ -1010,63 +1010,88 @@ def test_discarded_names_are_logged(caplog):
     assert "motivo=year total=1 muestra=['Genesis.2021.S01.1080p (2026-12-11)']" in caplog.text
 
 
-async def test_search_stops_when_time_budget_would_be_exceeded(monkeypatch):
-    clock = [0.0]
-    monkeypatch.setattr("app.services.search.time.monotonic", lambda: clock[0])
-    searched: list[str] = []
-
-    class Metadata:
-        async def details(self, *args):
-            return MediaMetadata(["Uno del todo", "Dos del todo", "Tres del todo", "Cuatro del todo"], year="2020")
-
-    class AirDC:
-        async def search(self, variants, season, extensions, folder_filter=None):
-            searched.extend(variants)
-            clock[0] += 30
-            return []
-
-    class Repository:
-        async def save_releases(self, results):
-            pass
-
-    class Cache:
-        async def get_or_create(self, key, factory):
-            return await factory()
-
-    service = SearchService(
-        cast(Any, AirDC()), cast(Any, Metadata()), cast(Any, Repository()), cast(Any, Cache()), Settings(testing=True)
-    )
-    await service.search(None, "2000", None, "1", None, None, None)
-    assert len(searched) == 2
-
-
-async def test_simultaneous_searches_answer_within_the_time_budget():
-    slot = asyncio.Semaphore(1)
-    finished: list[str] = []
-
+def _variant_service(airdcpp, cache=None, **settings):
     class Metadata:
         async def details(self, query, *args):
-            return MediaMetadata([query], year="2020")
-
-    class AirDC:
-        async def search(self, variants, season, extensions, folder_filter=None):
-            async with slot:
-                await asyncio.sleep(0.05)
-                finished.extend(variants)
-                return []
+            return MediaMetadata(["Uno del todo", "Dos del todo", "Tres del todo"], year="2020")
 
     class Repository:
         async def save_releases(self, results):
             pass
 
-    settings = Settings(testing=True).model_copy(update={"search_time_budget": 0.12, "search_max_variants": 1})
-    service = SearchService(
-        cast(Any, AirDC()), cast(Any, Metadata()), cast(Any, Repository()), AsyncTTLCache(60, 1, 50), settings
+    values = {"search_max_variants": 3, "search_min_accepted_results": 2, **settings}
+    return SearchService(
+        cast(Any, airdcpp),
+        cast(Any, Metadata()),
+        cast(Any, Repository()),
+        cache or AsyncTTLCache(60, 60, 50),
+        Settings(testing=True).model_copy(update=values),
     )
-    started = asyncio.get_running_loop().time()
-    names = [f"Pelicula distinta {word}" for word in ("alfa", "beta", "gamma", "delta", "epsilon", "zeta")]
-    results = await asyncio.gather(*(service.search(name, "2000", None, None, None, None, None) for name in names))
-    assert results == [[]] * len(names)
-    assert asyncio.get_running_loop().time() - started < 0.25
-    assert len(finished) == 2
-    assert not slot.locked()
+
+
+def _movie(name: str) -> SearchResult:
+    title, _, tag = name.partition("|")
+    return SearchResult(release_id=name, name=f"{title}.2020{tag}.1080p.mkv", size=2 * 1024**3, item_type="file")
+
+
+async def test_answer_at_the_deadline_keeps_searching_and_caches_only_the_complete_result():
+    searched: list[str] = []
+
+    class AirDC:
+        async def search(self, variants, season, extensions, folder_filter=None, quiet=None):
+            await asyncio.sleep(0.05)
+            searched.extend(variants)
+            return [_movie(variants[0].removesuffix(" 2020").replace(" ", "."))]
+
+    service = _variant_service(AirDC(), search_min_accepted_results=9, search_response_deadline=0.08)
+    first = await service.search(None, "2000", None, "1", None, None, None)
+    assert len(first) == 1
+    await asyncio.sleep(0.15)
+    second = await service.search(None, "2000", None, "1", None, None, None)
+    assert len(second) == 3
+    assert len(searched) == 3
+
+
+async def test_abandoned_search_finishes_and_is_served_from_cache():
+    searched: list[str] = []
+
+    class AirDC:
+        async def search(self, variants, season, extensions, folder_filter=None, quiet=None):
+            await asyncio.sleep(0.03)
+            searched.extend(variants)
+            return []
+
+    service = _variant_service(AirDC())
+    request = asyncio.create_task(service.search(None, "2000", None, "1", None, None, None))
+    await asyncio.sleep(0.01)
+    request.cancel()
+    await asyncio.gather(request, return_exceptions=True)
+    await asyncio.sleep(0.15)
+    assert len(searched) == 3
+    assert await service.search(None, "2000", None, "1", None, None, None) == []
+    assert len(searched) == 3
+
+
+async def test_quiet_variant_lets_the_next_one_start_without_changing_the_result():
+    started: list[str] = []
+    cancelled: list[str] = []
+
+    class AirDC:
+        async def search(self, variants, season, extensions, folder_filter=None, quiet=None):
+            name = variants[0]
+            started.append(name)
+            try:
+                if name.startswith("Uno"):
+                    quiet.set()
+                    await asyncio.sleep(0.05)
+                    return [_movie("Uno.del.todo"), _movie("Uno.del.todo|.PROPER")]
+                await asyncio.sleep(5)
+                return [_movie("Dos.del.todo")]
+            except asyncio.CancelledError:
+                cancelled.append(name)
+                raise
+
+    results = await _variant_service(AirDC()).search(None, "2000", None, "1", None, None, None)
+    assert len(results) == 2
+    assert len(started) == 2
+    assert cancelled == started[1:]

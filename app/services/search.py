@@ -10,6 +10,7 @@ from app.services.airdcpp import AirDCClient
 from app.services.cache import AsyncTTLCache
 from app.services.database import Repository
 from app.services.metadata import MediaMetadata, MetadataClient
+from app.services.ordered import overlapped
 from app.utils.text import (
     SEASON_RE,
     clean_search_pattern,
@@ -107,6 +108,7 @@ class SearchService:
         self.repository = repository
         self.cache = cache
         self.settings = settings
+        self._progress: dict[str, dict[str, tuple[int, str, SearchResult]]] = {}
 
     async def search(
         self,
@@ -118,6 +120,7 @@ class SearchService:
         season: int | None,
         episode: int | None,
     ) -> list[SearchResult]:
+        started = time.monotonic()
         category_family = (category or "").split(",", maxsplit=1)[0][:1]
         media_type = "tv" if season is not None or (category or "").startswith("5") else "movie"
         metadata = await self.metadata.details(query, imdb_id, tmdb_id, tvdb_id, media_type)
@@ -154,73 +157,10 @@ class SearchService:
             else None
         )
 
-        async def perform() -> list[SearchResult]:
-            collected: dict[str, tuple[int, str, SearchResult]] = {}
-            started = previous_end = time.monotonic()
-            for position, variant in enumerate(selected_variants, start=1):
-                search_season = season if episode is None else None
-                options = {"folder_filter": folder_filter} if folder_filter is not None else {}
-                # El límite incluye la espera del turno: con muchas búsquedas a la vez, una petición que ya no va a
-                # llegar a tiempo se retira de la cola en vez de ocuparla cuando nadie espera su respuesta.
-                try:
-                    async with asyncio.timeout(self.settings.search_time_budget - (time.monotonic() - started)):
-                        raw = await self.airdcpp.search([variant], search_season, VIDEO_EXTENSIONS, **options)
-                except TimeoutError:
-                    logger.warning(
-                        "Búsqueda saturada: variante %d/%d query=%r sin terminar en %.0fs; se devuelven %d",
-                        position,
-                        len(selected_variants),
-                        variant,
-                        self.settings.search_time_budget,
-                        len(collected),
-                    )
-                    break
-                scored = self._filter_and_score(
-                    raw,
-                    titles,
-                    year,
-                    season,
-                    episode,
-                    media_type,
-                    tv_first_air_year=tv_first_air_year,
-                    expected_ids=expected_ids,
-                    metadata=metadata,
-                )
-                duplicates = 0
-                for entry in scored:
-                    release_id = entry[2].release_id
-                    if release_id in collected:
-                        duplicates += 1
-                    collected[release_id] = entry
-                enough = len(collected) >= self.settings.search_min_accepted_results
-                logger.info(
-                    "Variante %d/%d query=%r raw=%d validos=%d duplicados=%d acumulados=%d decision=%s",
-                    position,
-                    len(selected_variants),
-                    variant,
-                    len(raw),
-                    len(scored),
-                    duplicates,
-                    len(collected),
-                    "detener" if enough else "continuar",
-                )
-                if enough:
-                    break
-                # Con los hubs en cola cada variante puede tardar 40 s: mejor devolver lo que ya hay que agotar
-                # el tiempo de espera de Radarr/Sonarr y que marquen el indexador como caído.
-                now = time.monotonic()
-                elapsed, last = now - started, now - previous_end
-                previous_end = now
-                if position < len(selected_variants) and elapsed + last > self.settings.search_time_budget:
-                    logger.info(
-                        "Tiempo agotado: %.0fs en %d/%d variantes; se devuelve lo encontrado",
-                        elapsed,
-                        position,
-                        len(selected_variants),
-                    )
-                    break
+        async def finish(collected: dict[str, tuple[int, str, SearchResult]]) -> list[SearchResult]:
             ranked_entries = sorted(collected.values(), key=lambda item: (-item[0], item[1], -item[2].size))
-            filtered_results = [entry[2] for entry in ranked_entries]
+            # Copias: un resultado parcial no debe alterar los que la búsqueda completa todavía está reuniendo.
+            filtered_results = [entry[2].model_copy() for entry in ranked_entries]
             results = self._deduplicate_file_directories(filtered_results)
             self._infer_languages(results, metadata)
             self._normalize_arr_titles(results, metadata, media_type, year, season, episode)
@@ -233,7 +173,67 @@ class SearchService:
             await self.repository.save_releases(results)
             return results
 
-        return await self.cache.get_or_create(key, perform)
+        async def search_variant(variant: str, quiet: asyncio.Event) -> list[SearchResult]:
+            search_season = season if episode is None else None
+            options = {"folder_filter": folder_filter} if folder_filter is not None else {}
+            return await self.airdcpp.search([variant], search_season, VIDEO_EXTENSIONS, quiet=quiet, **options)
+
+        async def perform() -> list[SearchResult]:
+            collected: dict[str, tuple[int, str, SearchResult]] = {}
+            self._progress[key] = collected
+            try:
+                async with overlapped(selected_variants, search_variant) as found:
+                    async for position, variant, raw in found:
+                        scored = self._filter_and_score(
+                            raw,
+                            titles,
+                            year,
+                            season,
+                            episode,
+                            media_type,
+                            tv_first_air_year=tv_first_air_year,
+                            expected_ids=expected_ids,
+                            metadata=metadata,
+                        )
+                        duplicates = 0
+                        for entry in scored:
+                            release_id = entry[2].release_id
+                            if release_id in collected:
+                                duplicates += 1
+                            collected[release_id] = entry
+                        enough = len(collected) >= self.settings.search_min_accepted_results
+                        logger.info(
+                            "Variante %d/%d query=%r raw=%d validos=%d duplicados=%d acumulados=%d decision=%s",
+                            position,
+                            len(selected_variants),
+                            variant,
+                            len(raw),
+                            len(scored),
+                            duplicates,
+                            len(collected),
+                            "detener" if enough else "continuar",
+                        )
+                        if enough:
+                            break
+                return await finish(collected)
+            finally:
+                self._progress.pop(key, None)
+
+        async def partial() -> list[SearchResult]:
+            collected = dict(self._progress.get(key, {}))
+            logger.warning(
+                "Respuesta a los %.0fs con %d resultados; la búsqueda sigue y guardará el resultado completo: %r",
+                self.settings.search_response_deadline,
+                len(collected),
+                selected_variants[0],
+            )
+            return await finish(collected)
+
+        if not self.settings.search_response_deadline:
+            return await self.cache.get_or_create(key, perform)
+        return await self.cache.get_or_partial(
+            key, perform, started + self.settings.search_response_deadline, partial
+        )
 
     @staticmethod
     def _expected_external_ids(

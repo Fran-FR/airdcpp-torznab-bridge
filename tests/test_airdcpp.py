@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -1256,3 +1257,24 @@ async def test_messy_tv_folders_mixed_explicit_nested_quality_multiep_and_number
     assert specials is not None
     assert len(specials[0]) == 2
     await http.aclose()
+
+
+async def test_seasons_share_the_hub_query_and_use_the_manual_search_priority():
+    posted: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/hub_search"):
+            posted.append(json.loads(request.content))
+            return httpx.Response(200, json={"queue_time": 0})
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": 1})
+        if request.method == "GET":
+            return httpx.Response(200, json=[])
+        return httpx.Response(204)
+
+    settings = Settings(testing=True).model_copy(update={"search_timeout": 0.03, "search_poll_interval": 0.01})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = AirDCClient(http, settings)
+        await asyncio.gather(*(client.search(["Serie"], season, (".mkv",)) for season in (1, 2, 3)))
+    assert [item["query"].get("file_type") for item in posted] == ["directory", None]
+    assert {item["priority"] for item in posted} == {5}

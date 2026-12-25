@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import re
 import time
@@ -13,6 +14,7 @@ import httpx
 
 from app.config import Settings
 from app.models import SearchResult
+from app.services.cache import AsyncTTLCache
 from app.utils.text import (
     MULTI_SEASON_RE,
     SEASON_RE,
@@ -28,7 +30,12 @@ _VIDEO_EXTENSIONS = (".mkv", ".avi", ".mp4", ".m4v", ".mov", ".wmv", ".mpg", ".m
 _MIN_VIDEO_SIZE = 50 * 1024 * 1024
 _SUSPICIOUS_EXPLICIT_SEASON_FILES = 25
 _SUSPICIOUS_EXPLICIT_SEASON_BYTES = 80 * 1024**3
-_MAX_QUEUE_WAIT_SECONDS = 30.0
+_MAX_QUEUE_WAIT_SECONDS = 300.0
+# Prioridad «alta» de AirDC++: la que usa su propia web en las búsquedas a mano (una cada 5 s por hub). Sin indicarla,
+# la API aplica la baja (una cada 15 s). AirDC++ respeta además el intervalo mínimo configurado para cada hub.
+_SEARCH_PRIORITY = 5
+# Segundos sin ningún resultado, ya enviada la búsqueda, tras los que se adelanta la siguiente variante.
+_QUIET_AFTER_SECONDS = 2.0
 _SEP_RE = re.compile(r"[ ._-]+")
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _LEADING_EP_NUM_RE = re.compile(r"^\s*0*(\d{1,3})\s*[-._ )]")
@@ -117,6 +124,10 @@ class AirDCClient:
         ).decode()
         self._headers = {"Authorization": f"Basic {token}"}
         self.search_semaphore = asyncio.Semaphore(settings.airdcpp_max_active_searches)
+        self.inspect_semaphore = asyncio.Semaphore(settings.season_inspect_concurrency)
+        self._raw_cache: AsyncTTLCache[list[dict]] = AsyncTTLCache(
+            settings.search_cache_ttl, min(settings.search_negative_cache_ttl, 120), settings.search_cache_size
+        )
         self._filelist_locks_guard = asyncio.Lock()
         self._filelist_locks: dict[str, _FilelistLockEntry] = {}
 
@@ -166,16 +177,16 @@ class AirDCClient:
         season: int | None = None,
         extensions: tuple[str, ...] = (),
         folder_filter: Callable[[dict], bool] | None = None,
+        quiet: asyncio.Event | None = None,
     ) -> list[SearchResult]:
         collected: dict[str, SearchResult] = {}
-        async with self.search_semaphore:
-            for variant in variants:
-                for result in await self._search_once(variant, season, extensions, folder_filter):
-                    existing = collected.get(result.release_id)
-                    if not existing or len(result.name) > len(existing.name):
-                        collected[result.release_id] = result
-                if collected:
-                    break
+        for variant in variants:
+            for result in await self._search_once(variant, season, extensions, folder_filter, quiet):
+                existing = collected.get(result.release_id)
+                if not existing or len(result.name) > len(existing.name):
+                    collected[result.release_id] = result
+            if collected:
+                break
         return list(collected.values())
 
     @asynccontextmanager
@@ -196,69 +207,82 @@ class AirDCClient:
                 except httpx.HTTPError:
                     logger.warning("No se pudo eliminar la búsqueda AirDC++ %s", instance_id)
 
+    async def _hub_results(self, query_data: dict[str, object], quiet: asyncio.Event | None = None) -> list[dict]:
+        """Resultados de una consulta a los hubs, compartidos entre las peticiones que hacen la misma.
+
+        Sonarr pide cada temporada por separado y Lidarr repite el mismo texto en dos formatos: son la misma
+        consulta a los hubs, y solo cambia el filtro que se aplica después.
+        """
+
+        async def query_hubs() -> list[dict]:
+            async with self.search_semaphore, self._search_session() as instance_id:
+                return await self._collect_search_results(instance_id, query_data, quiet)
+
+        raw = await self._raw_cache.get_or_create(json.dumps(query_data, sort_keys=True), query_hubs)
+        return [dict(item) for item in raw]
+
+    async def aclose(self) -> None:
+        await self._raw_cache.aclose()
+
     async def _search_once(
         self,
         query: str,
         season: int | None,
         extensions: tuple[str, ...],
         folder_filter: Callable[[dict], bool] | None = None,
+        quiet: asyncio.Event | None = None,
     ) -> list[SearchResult]:
         try:
-            async with self._search_session() as instance_id:
-                query_data: dict[str, object] = {"pattern": query}
-                if season is None and extensions:
-                    # En películas y episodios sueltos filtrar por tipo vídeo y tamaño mínimo
-                    # evita consumir el límite por usuario del protocolo ADC con nfo/jpg/srt/epub.
-                    query_data.update(file_type="video", min_size=_MIN_VIDEO_SIZE)
+            query_data: dict[str, object] = {"pattern": query}
+            if season is None and extensions:
+                # En películas y episodios sueltos filtrar por tipo vídeo y tamaño mínimo
+                # evita consumir el límite por usuario del protocolo ADC con nfo/jpg/srt/epub.
+                query_data.update(file_type="video", min_size=_MIN_VIDEO_SIZE)
 
-                inspected_folders: set[tuple[str, str]] = set()
-                if season is not None:
-                    # En una busqueda amplia, los episodios individuales pueden
-                    # agotar el limite de resultados del protocolo ADC y ocultar la
-                    # carpeta que contiene la temporada. AirDC permite pedir solo
-                    # directorios, que son los candidatos mas utiles para Sonarr.
-                    directory_query = {**query_data, "file_type": "directory"}
-                    dir_raw = await self._collect_search_results(instance_id, directory_query)
-                    raw = await self._inspect_ambiguous_season_folders(
-                        dir_raw, query, season, inspected_folders, folder_filter
+            inspected_folders: set[tuple[str, str]] = set()
+            if season is not None:
+                # En una busqueda amplia, los episodios individuales pueden
+                # agotar el limite de resultados del protocolo ADC y ocultar la
+                # carpeta que contiene la temporada. AirDC permite pedir solo
+                # directorios, que son los candidatos mas utiles para Sonarr.
+                directory_query = {**query_data, "file_type": "directory"}
+                dir_raw = await self._hub_results(directory_query, quiet)
+                raw = await self._inspect_ambiguous_season_folders(
+                    dir_raw, query, season, inspected_folders, folder_filter
+                )
+                converted = self._convert_results(raw, query, season, extensions)
+                if converted:
+                    logger.info(
+                        "Temporada S%02d resuelta priorizando carpetas: resultados=%d",
+                        season,
+                        len(converted),
                     )
-                    converted = self._convert_results(raw, query, season, extensions)
-                    if converted:
-                        logger.info(
-                            "Temporada S%02d resuelta priorizando carpetas: resultados=%d",
-                            season,
-                            len(converted),
-                        )
-                        return converted
-                    if dir_raw and len(inspected_folders) < self.settings.season_inspect_max:
-                        # El hub soportó file_type="directory" y ya inspeccionamos todas
-                        # las carpetas candidatas; evitar un segundo hub_search evita
-                        # chocar con el anti-flood del hub durante todo search_timeout.
-                        return []
+                    return converted
+                if dir_raw and len(inspected_folders) < self.settings.season_inspect_max:
+                    # El hub soportó file_type="directory" y ya inspeccionamos todas
+                    # las carpetas candidatas; evitar un segundo hub_search evita
+                    # chocar con el anti-flood del hub durante todo search_timeout.
+                    return []
 
-                raw = await self._collect_search_results(instance_id, query_data)
-                if season is not None:
-                    raw = await self._inspect_ambiguous_season_folders(
-                        raw, query, season, inspected_folders, folder_filter
-                    )
-                return self._convert_results(raw, query, season, extensions)
+            raw = await self._hub_results(query_data, quiet)
+            if season is not None:
+                raw = await self._inspect_ambiguous_season_folders(
+                    raw, query, season, inspected_folders, folder_filter
+                )
+            return self._convert_results(raw, query, season, extensions)
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             raise AirDCError(f"Falló la búsqueda '{query}': {exc}") from exc
 
-    async def search_directories(self, pattern: str) -> list[dict]:
+    async def search_directories(self, pattern: str, quiet: asyncio.Event | None = None) -> list[dict]:
         """Busca solo carpetas y devuelve los resultados crudos de AirDC++.
 
         Se usa para música: un álbum es una carpeta y su ruta (con el artista en
         una carpeta superior) se necesita para validar y nombrar el resultado.
         """
-        async with self.search_semaphore:
-            try:
-                async with self._search_session() as instance_id:
-                    return await self._collect_search_results(
-                        instance_id, {"pattern": pattern, "file_type": "directory"}
-                    )
-            except (httpx.HTTPError, KeyError, ValueError) as exc:
-                raise AirDCError(f"Falló la búsqueda '{pattern}': {exc}") from exc
+        try:
+            return await self._hub_results({"pattern": pattern, "file_type": "directory"}, quiet)
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            raise AirDCError(f"Falló la búsqueda '{pattern}': {exc}") from exc
 
     async def open_filelist_ids(self) -> set[str] | None:
         try:
@@ -363,10 +387,12 @@ class AirDCClient:
             return 0.0
         return min(queue_time_ms / 1000.0, cap)
 
-    async def _collect_search_results(self, instance_id: str | int, query_data: dict[str, object]) -> list[dict]:
+    async def _collect_search_results(
+        self, instance_id: str | int, query_data: dict[str, object], quiet: asyncio.Event | None = None
+    ) -> list[dict]:
         response = await self.http.post(
             f"{self.settings.airdcpp_url}/api/v1/search/{instance_id}/hub_search",
-            json={"query": query_data, "hub_urls": []},
+            json={"query": query_data, "hub_urls": [], "priority": _SEARCH_PRIORITY},
             headers=self.headers,
         )
         response.raise_for_status()
@@ -378,7 +404,8 @@ class AirDCClient:
                 query_data.get("pattern"),
             )
             await asyncio.sleep(queue_wait)
-        deadline = time.monotonic() + self.settings.search_timeout
+        sent = time.monotonic()
+        deadline = sent + self.settings.search_timeout
         raw: list[dict] = []
         previous = -1
         stable = 0
@@ -397,6 +424,8 @@ class AirDCClient:
             else:
                 stable = 0
             previous = len(raw)
+            if quiet is not None and not raw and time.monotonic() - sent >= _QUIET_AFTER_SECONDS:
+                quiet.set()
         return raw
 
     def _convert_results(
@@ -759,11 +788,10 @@ class AirDCClient:
             if len(candidates) >= self.settings.season_inspect_max:
                 break
 
-        semaphore = asyncio.Semaphore(self.settings.season_inspect_concurrency)
         open_cids = await self.open_filelist_ids() if candidates else None
 
         async def inspect(item: dict, is_explicit: bool) -> tuple[dict, bool, str, dict | None]:
-            async with semaphore:
+            async with self.inspect_semaphore:
                 status, result = await self._inspect_partial_filelist_detailed(item, query, season, open_cids)
                 return item, is_explicit, status, result
 
@@ -1156,7 +1184,7 @@ class AirDCClient:
                 )
                 hub_response = await self.http.post(
                     f"{self.settings.airdcpp_url}/api/v1/search/{instance_id}/hub_search",
-                    json={"query": hub_query, "hub_urls": []},
+                    json={"query": hub_query, "hub_urls": [], "priority": _SEARCH_PRIORITY},
                     headers=self.headers,
                 )
                 hub_response.raise_for_status()

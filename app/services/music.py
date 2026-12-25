@@ -23,6 +23,7 @@ from app.models import SearchResult
 from app.services.airdcpp import AirDCClient
 from app.services.cache import AsyncTTLCache
 from app.services.database import Repository
+from app.services.ordered import overlapped
 from app.utils.music import (
     album_match_position,
     artist_matches,
@@ -112,6 +113,7 @@ class MusicSearchService:
         self.repository = repository
         self.cache = cache
         self.settings = settings
+        self._progress: dict[str, dict[tuple[str, str], tuple[int, dict]]] = {}
 
     @staticmethod
     def _clean_search_term(value: str) -> list[str]:
@@ -152,6 +154,7 @@ class MusicSearchService:
         return variants
 
     async def search(self, query: str | None, artist: str | None, album: str | None) -> list[SearchResult]:
+        started = time.monotonic()
         artist = (artist or "").strip() or None
         album = (album or "").strip() or None
         query = (query or "").strip() or None
@@ -160,44 +163,58 @@ class MusicSearchService:
             return []
         key = "music|" + "|".join(normalize_text(value or "") for value in (artist, album, query))
 
-        async def perform() -> list[SearchResult]:
-            accepted: dict[tuple[str, str], tuple[int, dict]] = {}
-            started = time.monotonic()
-            for position, variant in enumerate(selected, start=1):
-                try:
-                    async with asyncio.timeout(self.settings.search_time_budget - (time.monotonic() - started)):
-                        raw = await self.airdcpp.search_directories(variant)
-                except TimeoutError:
-                    logger.warning(
-                        "Búsqueda de música saturada: query=%r sin terminar en %.0fs; se devuelve lo encontrado",
-                        variant,
-                        self.settings.search_time_budget,
-                    )
-                    break
-                scored = self.filter_and_score(raw, query, artist, album)
-                for score, item in scored:
-                    location = self._location(item)
-                    if location not in accepted or score > accepted[location][0]:
-                        accepted[location] = (score, item)
-                enough = len(accepted) >= self.settings.search_min_accepted_results
-                logger.info(
-                    "Musica variante %d/%d query=%r raw=%d validos=%d acumulados=%d decision=%s",
-                    position,
-                    len(selected),
-                    variant,
-                    len(raw),
-                    len(scored),
-                    len(accepted),
-                    "detener" if enough else "continuar",
-                )
-                if enough:
-                    break
+        async def finish(accepted: dict[tuple[str, str], tuple[int, dict]]) -> list[SearchResult]:
             ranked = sorted(accepted.values(), key=lambda entry: (-entry[0], -int(float(entry[1].get("size", 0)))))
             results = await self._build_results([item for _, item in ranked], query, artist)
             await self.repository.save_releases(results)
             return results
 
-        return await self.cache.get_or_create(key, perform)
+        async def search_variant(variant: str, quiet: asyncio.Event) -> list[dict]:
+            return await self.airdcpp.search_directories(variant, quiet=quiet)
+
+        async def perform() -> list[SearchResult]:
+            accepted: dict[tuple[str, str], tuple[int, dict]] = {}
+            self._progress[key] = accepted
+            try:
+                async with overlapped(selected, search_variant) as found:
+                    async for position, variant, raw in found:
+                        scored = self.filter_and_score(raw, query, artist, album)
+                        for score, item in scored:
+                            location = self._location(item)
+                            if location not in accepted or score > accepted[location][0]:
+                                accepted[location] = (score, item)
+                        enough = len(accepted) >= self.settings.search_min_accepted_results
+                        logger.info(
+                            "Musica variante %d/%d query=%r raw=%d validos=%d acumulados=%d decision=%s",
+                            position,
+                            len(selected),
+                            variant,
+                            len(raw),
+                            len(scored),
+                            len(accepted),
+                            "detener" if enough else "continuar",
+                        )
+                        if enough:
+                            break
+                return await finish(accepted)
+            finally:
+                self._progress.pop(key, None)
+
+        async def partial() -> list[SearchResult]:
+            accepted = dict(self._progress.get(key, {}))
+            logger.warning(
+                "Respuesta a los %.0fs con %d resultados; la búsqueda sigue y guardará el resultado completo: %r",
+                self.settings.search_response_deadline,
+                len(accepted),
+                selected[0],
+            )
+            return await finish(accepted)
+
+        if not self.settings.search_response_deadline:
+            return await self.cache.get_or_create(key, perform)
+        return await self.cache.get_or_partial(
+            key, perform, started + self.settings.search_response_deadline, partial
+        )
 
     @staticmethod
     def _location(item: dict) -> tuple[str, str]:

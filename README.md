@@ -102,15 +102,15 @@ If containers share a Docker network, use the service name and internal port ins
 | `COMPLETED_RATIO` | no | `1.5` | Virtual ratio reported after completion |
 | `COMPLETED_SEEDING` | no | `false` | `false`: completed downloads are reported as `pausedUP` with their ratio limit reached, so Arr can **move** the files and remove the download. `true`: legacy `uploading` state, so Arr copies or hardlinks and leaves the download in AirDC++ (keeps it shared) |
 | `ALLOW_FILE_DELETE` | no | `false` | Allows removal requests to delete downloaded data |
-| `AIRDCPP_MAX_ACTIVE_SEARCHES` | no | `1` | Maximum simultaneous hub searches |
+| `AIRDCPP_MAX_ACTIVE_SEARCHES` | no | `3` | Maximum searches queued or collecting results at once. AirDC++ still spaces what it sends to each hub |
 | `SEARCH_TIMEOUT` | no | `10` | Maximum seconds per search variant |
 | `DOWNLOAD_SEARCH_TIMEOUT` | no | `30` | Maximum seconds to locate a source or prepare a folder when starting a download |
-| `SEARCH_CACHE_TTL` | no | `300` | Positive result cache lifetime |
-| `SEARCH_NEGATIVE_CACHE_TTL` | no | `30` | Empty result cache lifetime |
+| `SEARCH_CACHE_TTL` | no | `600` | Positive result cache lifetime |
+| `SEARCH_NEGATIVE_CACHE_TTL` | no | `300` | Empty result cache lifetime |
 | `SEARCH_CACHE_SIZE` | no | `256` | Maximum cached searches |
 | `SEARCH_MIN_ACCEPTED_RESULTS` | no | `5` | Result count before stopping variant expansion |
 | `SEARCH_MAX_VARIANTS` | no | `4` | Maximum title variants per request |
-| `SEARCH_TIME_BUDGET` | no | `85` | Seconds after which no further title variant is searched (the Arr apps give up at 100 s) |
+| `SEARCH_RESPONSE_DEADLINE` | no | `85` | Seconds after which the request is answered with what has been found (the Arr apps give up at 100 s). The search itself is never cut: it finishes and caches the complete result. `0` always waits |
 | `SEARCH_MAX_RESULTS` | no | `1000` | Maximum AirDC++ results read |
 | `SEASON_INSPECT_MAX` | no | `10` | Ambiguous folders inspected per season search (0–200) |
 | `SEASON_INSPECT_TIMEOUT` | no | `5` | File-list inspection timeout in seconds (1–120) |
