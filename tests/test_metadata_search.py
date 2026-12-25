@@ -1082,7 +1082,7 @@ async def test_quiet_variant_lets_the_next_one_start_without_changing_the_result
             started.append(name)
             try:
                 if name.startswith("Uno"):
-                    quiet.set()
+                    cast(asyncio.Event, quiet).set()
                     await asyncio.sleep(0.05)
                     return [_movie("Uno.del.todo"), _movie("Uno.del.todo|.PROPER")]
                 await asyncio.sleep(5)
