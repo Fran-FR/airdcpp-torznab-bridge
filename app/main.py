@@ -47,6 +47,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "AirDC++ Bridge v2 iniciado; database=%s music=%s", configured.db_path, configured.music_enabled
         )
         yield
+        await cache.aclose()
+        await airdcpp.aclose()
         await http.aclose()
 
     application = FastAPI(

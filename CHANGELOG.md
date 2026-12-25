@@ -13,7 +13,11 @@ All notable changes are documented here. This project follows semantic versionin
 
 ### Changed
 
-- `SEARCH_TIME_BUDGET` (85 s by default) stops searching further title variants when the hubs keep each search queued, so the request ends before the Arr apps time out. The limit includes the wait for a free search slot: with many simultaneous requests, one that cannot finish in time leaves the queue and returns what it has, instead of making Sonarr or Radarr disable the indexer.
+- Searches are always completed: all the title variants are searched even if the client disconnects or the Arr apps would time out, and only the complete result is cached. `SEARCH_RESPONSE_DEADLINE` (85 s) only decides when a request is answered with what has been found so far, so that Sonarr or Radarr do not disable the indexer.
+- Hub searches are sent with high priority, like the manual searches of the AirDC++ web interface (one every 5 s per hub). Without it, the AirDC++ API applies low priority (one every 15 s). The minimum interval configured for each hub is still honoured.
+- The next title variant is queued as soon as the previous one looks empty, and up to three searches overlap (`AIRDCPP_MAX_ACTIVE_SEARCHES`). Results are still evaluated in order, so the outcome does not change.
+- Identical hub queries are shared between requests, such as those of several seasons of a series.
+- Default cache lifetimes: 600 s with results and 300 s without them.
 - The log lists a sample of the discarded names, with the reason and the shared date.
 
 ## [2.2.1] - 2026-12-23
