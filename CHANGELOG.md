@@ -10,6 +10,7 @@ All notable changes are documented here. This project follows semantic versionin
 - The root of a series title alone no longer matches (`CSI S01` for `CSI: Miami`) unless the year or an external ID confirms it.
 - Movies without the release year are accepted when they carry the requested ID, or when the full title has three or more words and the name has no other year.
 - Music folders named `Year - Album Artist` (`2010 - … Featuring Norah Jones (Album)`) are recognised as the requested album and offered as `Artist - Album (Year)`. Lidarr took the year for the artist and rejected them with "Unknown Artist". In free-text searches the artist is only added when it is next to the title or is one of the parent folders.
+- Self-titled albums (`Low` by Low) need something besides the title to be offered as the requested artist: the artist in the name (`Low - Low`), an artist folder above it, or the requested year (`year`, sent by Lidarr) under a generic folder. The title alone also matched `Low` by David Bowie. Doubtful folders are still listed for the interactive search, last and with the name of their parent folder, and they do not stop the search.
 - External ID tags are also read in parentheses and as `tmdbid-`/`tvdbid-`/`imdbid-`.
 
 ### Changed
