@@ -10,6 +10,7 @@ from app.utils.music import (
     artist_matches,
     codec_from_files,
     display_name,
+    split_query,
 )
 
 MB = 1024 * 1024
@@ -83,6 +84,55 @@ def test_album_match_requires_word_boundaries_and_known_prefix():
     )
     assert album_match_position("A Night at the Opera", "CD 04 - A Night At The Opera", "Queen") == 2
     assert album_match_position("The Dark Side of the Moon", "LP 09 - The Dark Side Of The Moon", "Pink Floyd") == 2
+
+
+NORAH = "2010 - \u2026 Featuring Norah Jones (Album)"
+
+
+def test_album_followed_by_its_artist_is_the_same_album():
+    assert album_match_position("Featuring", NORAH, "Norah Jones") == 1
+    assert album_match_position("Love", "2006 - Love The Beatles [FLAC]", "The Beatles") == 1
+    # El artista tiene que ir entero y cerrar el título.
+    assert album_match_position("Featuring", "2010 - Featuring Norah", "Norah Jones") is None
+    assert album_match_position("Ten", "1991 - Ten Pearl Jam Covers", "Pearl Jam") is None
+    assert album_match_position("Duets", "2010 - Duets feat. Norah Jones", "Norah Jones") is None
+    assert album_match_position("Featuring", "2010 - VA Featuring Norah Jones", "Norah Jones") is None
+    assert album_match_position("Featuring", "Tribute - Featuring Norah Jones", "Norah Jones") is None
+
+
+def test_display_name_drops_the_artist_after_the_album():
+    expected = "Norah Jones - \u2026 Featuring (Album) (2010) [FLAC]"
+    assert display_name(NORAH, "Norah Jones", "FLAC", "Featuring") == expected
+    assert display_name("1991 - Ten - Pearl Jam", "Pearl Jam", "FLAC", "Ten") == "Pearl Jam - Ten (1991) [FLAC]"
+    assert display_name("1991 - Metallica", "Metallica", "FLAC", "Metallica") == "Metallica - Metallica (1991) [FLAC]"
+    assert display_name("Ten (Pearl Jam)", "Pearl Jam", None, "Ten") == "Pearl Jam - Ten (Pearl Jam)"
+
+
+def test_free_query_is_split_only_when_the_folder_backs_it():
+    query = "Norah Jones Featuring"
+    assert split_query(query, NORAH, f"/Musica/{NORAH}/") == ("Norah Jones", "Featuring")
+    in_path = split_query(query, "2010 - Featuring", "/Musica/Norah Jones/2010 - Featuring/")
+    assert in_path == ("Norah Jones", "Featuring")
+    # Discos de otros: la carpeta solo la menciona, o es de un homenaje.
+    assert split_query("Norah Jones Duets", "2010 - Duets feat. Norah Jones", "/Musica/Tony Bennett/x/") is None
+    assert split_query(query, "2010 - Featuring", "/Musica/Homenaje a Norah Jones/2010 - Featuring/") is None
+    # Reparto dudoso: ¿"Pearl Jam" + "Ten Club" o "Pearl Jam Ten" + "Club"?
+    assert split_query("Pearl Jam Ten Club", "1991 - Pearl Jam Ten Club", "/Musica/x/") is None
+
+
+async def test_year_first_folder_is_named_after_the_requested_artist(tmp_path):
+    service = MusicSearchService(None, None, None, settings(tmp_path))  # type: ignore[arg-type]
+    name = NORAH + " [FLAC]"
+    item = directory("1", name, f"/Musica/{name}/")
+    expected = ["Norah Jones - \u2026 Featuring (Album) (2010) [FLAC]"]
+    assert [score for score, _ in service.filter_and_score([item], None, "Norah Jones", "Featuring")]
+    structured = await service._build_results([item], None, "Norah Jones", "Featuring")
+    free = await service._build_results([item], "Norah Jones Featuring", None)
+    assert [result.name for result in structured] == expected
+    assert [result.name for result in free] == expected
+    other = directory("2", "2010 - Duets feat. Norah Jones [FLAC]", "/Musica/Tony Bennett/2010 - Duets/")
+    unbacked = await service._build_results([other], "Norah Jones Duets", None)
+    assert [result.name for result in unbacked] == ["2010 - Duets feat. Norah Jones [FLAC]"]
 
 
 def test_artist_matches_name_path_articles_and_compact_names():
