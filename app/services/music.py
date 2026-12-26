@@ -31,6 +31,7 @@ from app.utils.music import (
     codec_from_files,
     codec_in_name,
     display_name,
+    is_other_album,
     is_self_titled,
     looks_like_discography,
     looks_like_video,
@@ -38,6 +39,7 @@ from app.utils.music import (
     path_segments,
     query_matches,
     self_titled_artist_confirmed,
+    self_titled_query,
     split_query,
     starts_with_number,
 )
@@ -64,6 +66,7 @@ _EXCLUDED_MUSIC_PATH_SEGMENTS = frozenset(
     }
 )
 UNCONFIRMED_ARTIST = "Artista sin confirmar"
+UNCONFIRMED_ALBUM = "Disco sin confirmar"
 logger = logging.getLogger(__name__)
 
 
@@ -154,7 +157,7 @@ class MusicSearchService:
                             if location not in accepted or score > accepted[location][0]:
                                 accepted[location] = (score, item)
                         # Los homónimos de autor dudoso no cuentan: se sigue buscando el del artista pedido.
-                        sure = sum(self._artist_is_sure(item, artist, album, year) for _, item in accepted.values())
+                        sure = sum(self._is_sure(item, artist, album, year) for _, item in accepted.values())
                         enough = sure >= self.settings.search_min_accepted_results
                         logger.info(
                             "Musica variante %d/%d query=%r raw=%d validos=%d acumulados=%d decision=%s",
@@ -195,10 +198,19 @@ class MusicSearchService:
         return str(user.get("cid") or item.get("id") or ""), str(item.get("path") or item.get("name") or "").casefold()
 
     @staticmethod
-    def _artist_is_sure(item: dict, artist: str | None, album: str | None, year: str | None) -> bool:
-        """Falso si el álbum se llama como el artista y nada más indica que sea suyo."""
+    def _is_other_album(item: dict, artist: str | None, album: str | None, year: str | None) -> bool:
+        """El álbum pedido se llama como el artista y la carpeta es de otro disco suyo."""
+        return bool(artist) and is_self_titled(artist, album) and is_other_album(
+            str(item.get("name") or ""), artist or "", year
+        )
+
+    @staticmethod
+    def _is_sure(item: dict, artist: str | None, album: str | None, year: str | None) -> bool:
+        """Falso si el álbum se llama como el artista y nada más indica que sea ese disco y suyo."""
         if not artist or not is_self_titled(artist, album):
             return True
+        if MusicSearchService._is_other_album(item, artist, album, year):
+            return False
         return self_titled_artist_confirmed(str(item.get("name") or ""), str(item.get("path") or ""), artist, year)
 
     @staticmethod
@@ -249,7 +261,7 @@ class MusicSearchService:
                 if not (in_name or in_path):
                     rejected["artist"] += 1
                     continue
-                if MusicSearchService._artist_is_sure(item, artist, album, year):
+                if MusicSearchService._is_sure(item, artist, album, year):
                     score += 20 if in_name else 10
             if not artist and not album and query and not query_matches(query, name, path):
                 rejected["query"] += 1
@@ -321,7 +333,14 @@ class MusicSearchService:
                     continue
             name = str(item.get("name") or "")
             shown_artist, shown_album = artist, album
-            if artist and not self._artist_is_sure(item, artist, album, year):
+            lidarr_query = None if artist or album else self_titled_query(query)
+            if self._is_other_album(item, artist, album, year) or (
+                lidarr_query and is_other_album(name, *lidarr_query)
+            ):
+                # "2016 - Dua Lipa - New Love (Remixes) [Dua Lipa Limited]" al buscar "Dua Lipa": con el artista
+                # delante, Lidarr leería el sello como título y lo descargaría. Queda para la búsqueda manual.
+                shown_artist, shown_album = UNCONFIRMED_ALBUM, None
+            elif artist and not self._is_sure(item, artist, album, year):
                 # Otro artista puede tener un álbum con ese título ("David Bowie/1977 - Low" al buscar
                 # "Low" de Low). Se entrega con el nombre de su carpeta superior, sin atribuirlo al
                 # artista pedido: Lidarr no lo descarga solo y sigue a la vista en la búsqueda manual.
