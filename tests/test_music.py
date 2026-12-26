@@ -321,6 +321,59 @@ async def test_doubtful_self_titled_goes_last_and_does_not_stop_the_search(tmp_p
     assert searched == ["Metallica Metallica", "Metallica"]
 
 
+LABEL = " [WEB FLAC][Dua Lipa Limited][825646480395]"
+DUA_LIPA = [
+    "2017 - Dua Lipa",
+    "Dua Lipa (2017)",
+    "Dua Lipa - Dua Lipa (Complete Edition 2018)",
+    "2017 - Dua Lipa - Dua Lipa",
+    "2017 - Dua Lipa - Deluxe Edition",
+    "2017 - Dua Lipa - [FLAC]",
+    "01 - 2017 - Dua Lipa (Deluxe)",
+    "Dua Lipa (2017) Complete Edition",
+    "Dua Lipa (2021) Remastered",
+    "Dua Lipa (2021) Dua Lipa",
+    "dua_lipa-dua_lipa-web-flac-2017-grp",
+]
+OTHER_DUA_LIPA = [
+    ("2016 - Dua Lipa - New Love (Remixes)", "Dua Lipa - New Love (Remixes) (2016)"),
+    ("2016 - Dua Lipa - Last Dance (Remixes)", "Dua Lipa - Last Dance (Remixes) (2016)"),
+    ("2017 - Dua Lipa - Thinking 'Bout You (Decco Remix)", "Dua Lipa - Thinking 'Bout You (Decco Remix) (2017)"),
+    ("01 - Dua Lipa - 2016 - New Love (Remixes)", "Dua Lipa - 2016 - New Love (Remixes)"),
+    ("Dua Lipa (2016) New Love (Remixes)", "Dua Lipa (2016) New Love (Remixes)"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", DUA_LIPA)
+async def test_right_self_titled_album_is_offered_as_before(tmp_path, monkeypatch, name):
+    raw = [directory(1, name + LABEL, f"/Musica/Dua Lipa/{name}/")]
+    names, _ = await shown_names(tmp_path, monkeypatch, raw, None, "Dua Lipa", "Dua Lipa", "2017")
+    assert len(names) == 1
+    assert names[0].lower().startswith("dua lipa - dua")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "shown"), OTHER_DUA_LIPA)
+async def test_single_by_the_same_artist_is_not_the_self_titled_album(tmp_path, monkeypatch, name, shown):
+    raw = [directory(1, name + LABEL, f"/Musica/Dua Lipa/{name}/")]
+    names, _ = await shown_names(tmp_path, monkeypatch, raw, None, "Dua Lipa", "Dua Lipa", "2017")
+    assert names == [f"Disco sin confirmar - {shown}{LABEL}"]
+
+
+@pytest.mark.asyncio
+async def test_single_in_the_free_query_is_not_the_self_titled_album(tmp_path, monkeypatch):
+    raw = [
+        directory(1, "Dua Lipa - Thinking 'Bout You (2017)" + LABEL, "/Musica/x/", cid="A"),
+        directory(2, "Dua Lipa - Dua Lipa (2017)" + LABEL, "/Musica/y/", cid="B"),
+    ]
+    names, _ = await shown_names(tmp_path, monkeypatch, raw, "Dua Lipa Dua Lipa 2017", None, None)
+    assert sorted(names) == [
+        "Disco sin confirmar - Dua Lipa - Thinking 'Bout You (2017)" + LABEL,
+        "Dua Lipa - Dua Lipa (2017)" + LABEL,
+    ]
+
+
 def test_free_query_with_year_needs_the_artist_too():
     assert split_query("Low Low 1994", "1977 - Low 1994", "/Musica/David Bowie/1977 - Low 1994/") is None
     assert split_query("Low Low 1994", "01 - Low 1994", "/Musica/Low/01 - Low 1994/") == ("Low", "Low 1994")

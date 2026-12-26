@@ -165,6 +165,7 @@ _ALBUM_ARTIST_GAP_RE = re.compile(r"^[\s._\-\u2013\u2014\u2026]*(?:the[\s._]+)?$
 _BRACKETS_RE = re.compile(r"[\[({][^\])}]*[\])}]")
 _YEAR_RANGE_RE = re.compile(r"[\[(]?\b(?:19|20)\d{2}\s*[-\u2013]\s*(?:19|20)\d{2}\b[\])]?")
 _TRAILING_YEAR_RE = re.compile(r"\s(?:19|20)\d{2}$")
+_YEAR_AFTER_ARTIST_RE = re.compile(r"[\s._-]+(?:[\[(](?=\d{4}[\])]))?((?:19|20)\d{2})[\])]?(?=[\s._-]|$)")
 _TRIBUTE_RE = re.compile(r"\btribute\b", re.I)
 
 
@@ -312,6 +313,52 @@ def self_titled_artist_confirmed(folder_name: str, path: str | None, artist: str
     )
 
 
+def is_other_album(folder_name: str, artist: str, year: str | None = None) -> bool:
+    """La carpeta nombra otro disco del artista cuando se busca el que se llama como él.
+
+    En "2016 - Dua Lipa - New Love (Remixes)" y "Dua Lipa (2016) New Love", "Dua Lipa" es el artista y no el
+    título. Sí valen "2017 - Dua Lipa", "2017 - Dua Lipa - Dua Lipa" y "2017 - Dua Lipa - Deluxe Edition".
+    """
+    if album_match_position(artist, folder_name, artist) is None:
+        return True
+    parts = _ARTIST_SEPARATOR_RE.split(folder_name.strip())
+    while len(parts) > 1 and _NUMBER_PART_RE.match(parts[0].strip()):
+        parts.pop(0)
+    name = " - ".join(parts)
+    rest = split_artist_prefix(name, artist)
+    if rest is not None:
+        return not _names_title(rest, artist)
+    # "Artista (AÑO) Título": con el año pedido puede ser un comentario; con otro, es otro disco.
+    found = _YEAR_AFTER_ARTIST_RE.search(name)
+    if not year or not found or found.group(1) == year or not _is_artist(name[: found.start()], artist):
+        return False
+    return not _names_title(name[found.end() :], artist)
+
+
+def _names_title(text: str, artist: str) -> bool:
+    """Lo que sigue al artista es otra vez su nombre (el título del disco) o solo datos de la edición."""
+    return _is_edition(text) or any(album_match_position(artist, text, who) is not None for who in (None, artist))
+
+
+def _is_edition(text: str) -> bool:
+    """Tras el título no hay otro título: solo años o números, un bloque (...)/[...] o palabras de edición."""
+    words, spans = _word_spans(text)
+    start = next((index for index, word in enumerate(words) if not word.isdigit()), None)
+    if start is None or words[start] in _ALBUM_BOUNDARY_WORDS:
+        return True
+    return bool(re.search(r"[(\[{]", _BRACKETS_RE.sub(" ", text[: spans[start][0]])))
+
+
+def self_titled_query(query: str | None) -> tuple[str, str] | None:
+    """"Low Low 1994" -> ("Low", "1994"): así busca Lidarr por texto un disco que se llama como el artista."""
+    terms = (query or "").split()
+    half = len(terms) // 2
+    if len(terms) < 3 or len(terms) % 2 == 0 or not _YEAR_RE.match(terms[-1]):
+        return None
+    artist, album = " ".join(terms[:half]), " ".join(terms[half:-1])
+    return (artist, terms[-1]) if is_self_titled(artist, album) else None
+
+
 def _is_artist_folder(segment: str, artist: str) -> bool:
     """Carpeta del artista: "Low", "012. Low", "Low [FLAC]", "Low - Discografia". No "1977 - Low" ni "Low (1977)"."""
     # Un año suelto es de un álbum; un periodo ("1994-2021"), de una discografía.
@@ -428,6 +475,9 @@ def display_name(folder_name: str, artist: str | None, codec: str | None, album:
                     year = number.group(1)
                 parts.pop(0)
             elif _is_artist(head, artist):
+                if is_self_titled(artist, album) and _is_edition(" - ".join(parts[1:])):
+                    # "2017 - Dua Lipa - Deluxe Edition": aquí "Dua Lipa" es el título.
+                    break
                 parts.pop(0)
             else:
                 break

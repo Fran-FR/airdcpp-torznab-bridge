@@ -11,6 +11,7 @@ All notable changes are documented here. This project follows semantic versionin
 - Movies without the release year are accepted when they carry the requested ID, or when the full title has three or more words and the name has no other year.
 - Music folders named `Year - Album Artist` (`2010 - … Featuring Norah Jones (Album)`) are recognised as the requested album and offered as `Artist - Album (Year)`. Lidarr took the year for the artist and rejected them with "Unknown Artist". In free-text searches the artist is only added when it is next to the title or is one of the parent folders.
 - Self-titled albums (`Low` by Low) need something besides the title to be offered as the requested artist: the artist in the name (`Low - Low`), an artist folder above it, or the requested year (`year`, sent by Lidarr) under a generic folder. The title alone also matched `Low` by David Bowie. Doubtful folders are still listed for the interactive search, last and with the name of their parent folder, and they do not stop the search.
+- When the album is named after the artist, other releases of the same artist in `Year - Artist - Title` folders (`2016 - Dua Lipa - New Love (Remixes) [Dua Lipa Limited]`) are no longer offered as that album: Lidarr read the label as the title and downloaded them. They are still listed for the interactive search, last and as `Disco sin confirmar - …`. The same applies to the text search Lidarr makes with the year (`Dua Lipa Dua Lipa 2017`).
 - External ID tags are also read in parentheses and as `tmdbid-`/`tvdbid-`/`imdbid-`.
 
 ### Changed
