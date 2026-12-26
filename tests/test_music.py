@@ -1,4 +1,5 @@
 import httpx
+import pytest
 import respx
 from fastapi.testclient import TestClient
 
@@ -242,6 +243,101 @@ def test_music_filter_rejects_self_titled_artist_root_and_covers_dirs():
     accepted = MusicSearchService.filter_and_score(raw, None, "Metallica", "Metallica")
     assert [item["id"] for _, item in accepted] == [2]
     assert MusicSearchService.filter_and_score([raw[2]], None, "Pink Floyd", "The Dark Side of the Moon") == []
+
+
+CONFIRMED_SELF_TITLED = [
+    ("1994 - Low", "/Musica/Low/1994 - Low/"),
+    ("Low (Deluxe Edition)", "/Musica/Low [FLAC]/Low (Deluxe Edition)/"),
+    ("Low", "/Musica/012. Low/Low/"),
+    ("Low (1994)", "/Musica/Low - Discografia/Low (1994)/"),
+    ("Low (1994)", "/Musica/L/Low Discografia FLAC/Albums/Low (1994)/"),
+    ("Low (1994)", "/Musica/Low (1994-2021) [FLAC]/Low (1994)/"),
+    ("Low (Deluxe)", "/Musica/Low (US)/Low (Deluxe)/"),
+    ("Low - Low (Remastered)", "/Varios/Low - Low (Remastered)/"),
+    ("Low Low (1994)", "/Varios/Low Low (1994)/"),
+    ("1994 - Low - Low", "/Varios/1994 - Low - Low/"),
+    ("low-low-web-flac-1994-grp", "/Varios/low-low-web-flac-1994-grp/"),
+    # Sin artista a la vista, pero con el año pedido bajo una carpeta que no dice nada.
+    ("Low (1994) [FLAC]", "/Musica/FLAC/Low (1994) [FLAC]/"),
+    ("1994 - Low", "/Musica/L/1994 - Low/"),
+]
+UNCONFIRMED_SELF_TITLED = [
+    ("1977 - Low (1991 EMI)", "/M/David Bowie/1977 - Low (1991 EMI)/", "David Bowie - Low (1991 EMI) (1977) [FLAC]"),
+    ("Low (1994)", "/Musica/Otro Grupo/Low (1994)/", "Otro Grupo - Low (1994) [FLAC]"),
+    ("Low (Deluxe Remixes)", "/Musica/Low (Deluxe Remixes)/", "Artista sin confirmar - Low (Deluxe Remixes) [FLAC]"),
+    ("Low (Low Remixes)", "/Musica/Varios/Low (Low Remixes)/", "Varios - Low (Low Remixes) [FLAC]"),
+    ("Low (1977)", "/Musica/Low Quality/Low (1977)/", "Artista sin confirmar - Low (1977) [FLAC]"),
+    ("Low (1991 EMI)", "/Musica/David Bowie/1977 - Low/Low (1991 EMI)/", "1977 - Low - Low (1991 EMI) [FLAC]"),
+]
+
+
+async def shown_names(tmp_path, monkeypatch, raw, query, artist, album, year=None, **overrides):
+    app = create_app(settings(tmp_path, music_inspect_max=0, **overrides))
+    searched = []
+    with TestClient(app):
+        service = app.state.music_service
+
+        async def search_directories(variant, quiet=None):
+            searched.append(variant)
+            return raw
+
+        async def save_releases(results):
+            return None
+
+        monkeypatch.setattr(service.airdcpp, "search_directories", search_directories)
+        monkeypatch.setattr(service.repository, "save_releases", save_releases)
+        results = await service.search(query, artist, album, year)
+    return [result.name for result in results], searched
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "path"), CONFIRMED_SELF_TITLED)
+async def test_self_titled_album_backed_by_the_artist_is_still_offered(tmp_path, monkeypatch, name, path):
+    names, _ = await shown_names(tmp_path, monkeypatch, [directory(1, name, path)], None, "Low", "Low", "1994")
+    assert len(names) == 1
+    assert names[0].lower().startswith("low - low")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "path", "expected"), UNCONFIRMED_SELF_TITLED)
+async def test_same_title_from_another_artist_is_not_attributed(tmp_path, monkeypatch, name, path, expected):
+    raw = [directory(1, name + " [FLAC]", path)]
+    names, _ = await shown_names(tmp_path, monkeypatch, raw, None, "Low", "Low", "1994")
+    # Sigue a la vista para la búsqueda manual, pero no como "Low - Low".
+    assert names == [expected]
+
+
+@pytest.mark.asyncio
+async def test_doubtful_self_titled_goes_last_and_does_not_stop_the_search(tmp_path, monkeypatch):
+    raw = [
+        directory(1, "Metallica (1999)", "/Musica/Otro Grupo/Metallica (1999)/", size_mb=900, cid="A"),
+        directory(2, "Metallica (1991)", "/Musica/Metallica/Metallica (1991)/", size_mb=300, cid="B"),
+    ]
+    options = {"search_min_accepted_results": 2}
+    names, searched = await shown_names(
+        tmp_path, monkeypatch, raw, None, "Metallica", "Metallica", "1991", **options
+    )
+    assert names == ["Metallica - Metallica (1991)", "Otro Grupo - Metallica (1999)"]
+    assert searched == ["Metallica Metallica", "Metallica"]
+
+
+def test_free_query_with_year_needs_the_artist_too():
+    assert split_query("Low Low 1994", "1977 - Low 1994", "/Musica/David Bowie/1977 - Low 1994/") is None
+    assert split_query("Low Low 1994", "01 - Low 1994", "/Musica/Low/01 - Low 1994/") == ("Low", "Low 1994")
+
+
+def test_year_reaches_the_music_service(tmp_path, monkeypatch):
+    app = create_app(settings(tmp_path))
+    received = []
+
+    async def search(*args):
+        received.append(args)
+        return []
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(app.state.music_service, "search", search)
+        client.get("/torznab/api", params={"t": "music", "artist": "Low", "album": "Low", "year": "1994"})
+    assert received == [(None, "Low", "Low", "1994")]
 
 
 # --- API

@@ -31,6 +31,7 @@ async def torznab(
     tvdbid: str | None = None,
     artist: str | None = None,
     album: str | None = None,
+    year: str | None = None,
     season: str | None = None,
     ep: str | None = None,
     limit: str | None = None,
@@ -70,7 +71,7 @@ async def torznab(
         return Response(xml, media_type="application/xml")
     try:
         if is_music:
-            results = await request.app.state.music_service.search(q, artist, album)
+            results = await request.app.state.music_service.search(q, artist, album, year)
         elif result_category(effective_cat) == "3000":
             results = []
         else:

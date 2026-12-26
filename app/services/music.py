@@ -25,16 +25,19 @@ from app.services.cache import AsyncTTLCache
 from app.services.database import Repository
 from app.services.ordered import overlapped
 from app.utils.music import (
+    GENERIC_MUSIC_DIRS,
     album_match_position,
     artist_matches,
     codec_from_files,
     codec_in_name,
     display_name,
+    is_self_titled,
     looks_like_discography,
     looks_like_video,
     loose_words,
     path_segments,
     query_matches,
+    self_titled_artist_confirmed,
     split_query,
     starts_with_number,
 )
@@ -42,46 +45,6 @@ from app.utils.text import normalize_text, strip_diacritics
 
 MIN_ALBUM_SIZE = 5 * 1024 * 1024
 MAX_ALBUM_SIZE = 20 * 1024 * 1024 * 1024
-_GENERIC_PARENT_DIRS = frozenset(
-    {
-        "music",
-        "musica",
-        "muzik",
-        "audio",
-        "flac",
-        "mp3",
-        "lossless",
-        "albums",
-        "album",
-        "discos",
-        "studio",
-        "artistas",
-        "artists",
-        "discografia",
-        "discografias",
-        "discography",
-        "bandas sonoras",
-        "soundtracks",
-        "soundtrack",
-        "ost",
-        "bso",
-        "conciertos",
-        "rock",
-        "metal",
-        "pop",
-        "jazz",
-        "redacted",
-        "downloads",
-        "descargas",
-        "share",
-        "shared",
-        "media",
-        "torrent",
-        "torrents",
-        "airdcpp",
-        "dc",
-    }
-)
 _EXCLUDED_MUSIC_PATH_SEGMENTS = frozenset(
     {
         "covers",
@@ -100,6 +63,7 @@ _EXCLUDED_MUSIC_PATH_SEGMENTS = frozenset(
         "karaokekanta",
     }
 )
+UNCONFIRMED_ARTIST = "Artista sin confirmar"
 logger = logging.getLogger(__name__)
 
 
@@ -155,7 +119,9 @@ class MusicSearchService:
                     variants.append(variant)
         return variants
 
-    async def search(self, query: str | None, artist: str | None, album: str | None) -> list[SearchResult]:
+    async def search(
+        self, query: str | None, artist: str | None, album: str | None, year: str | None = None
+    ) -> list[SearchResult]:
         started = time.monotonic()
         artist = (artist or "").strip() or None
         album = (album or "").strip() or None
@@ -163,11 +129,13 @@ class MusicSearchService:
         selected = self.variants(query, artist, album)[: self.settings.search_max_variants]
         if not selected:
             return []
-        key = "music|" + "|".join(normalize_text(value or "") for value in (artist, album, query))
+        # Lidarr solo manda el año si el álbum se llama como el artista; en los demás casos no influye.
+        year = (year or "").strip() or None if is_self_titled(artist, album) else None
+        key = "music|" + "|".join(normalize_text(value or "") for value in (artist, album, query, year))
 
         async def finish(accepted: dict[tuple[str, str], tuple[int, dict]]) -> list[SearchResult]:
             ranked = sorted(accepted.values(), key=lambda entry: (-entry[0], -int(float(entry[1].get("size", 0)))))
-            results = await self._build_results([item for _, item in ranked], query, artist, album)
+            results = await self._build_results([item for _, item in ranked], query, artist, album, year)
             await self.repository.save_releases(results)
             return results
 
@@ -180,12 +148,14 @@ class MusicSearchService:
             try:
                 async with overlapped(selected, search_variant) as found:
                     async for position, variant, raw in found:
-                        scored = self.filter_and_score(raw, query, artist, album)
+                        scored = self.filter_and_score(raw, query, artist, album, year)
                         for score, item in scored:
                             location = self._location(item)
                             if location not in accepted or score > accepted[location][0]:
                                 accepted[location] = (score, item)
-                        enough = len(accepted) >= self.settings.search_min_accepted_results
+                        # Los homónimos de autor dudoso no cuentan: se sigue buscando el del artista pedido.
+                        sure = sum(self._artist_is_sure(item, artist, album, year) for _, item in accepted.values())
+                        enough = sure >= self.settings.search_min_accepted_results
                         logger.info(
                             "Musica variante %d/%d query=%r raw=%d validos=%d acumulados=%d decision=%s",
                             position,
@@ -225,8 +195,15 @@ class MusicSearchService:
         return str(user.get("cid") or item.get("id") or ""), str(item.get("path") or item.get("name") or "").casefold()
 
     @staticmethod
+    def _artist_is_sure(item: dict, artist: str | None, album: str | None, year: str | None) -> bool:
+        """Falso si el álbum se llama como el artista y nada más indica que sea suyo."""
+        if not artist or not is_self_titled(artist, album):
+            return True
+        return self_titled_artist_confirmed(str(item.get("name") or ""), str(item.get("path") or ""), artist, year)
+
+    @staticmethod
     def filter_and_score(
-        raw: list[dict], query: str | None, artist: str | None, album: str | None
+        raw: list[dict], query: str | None, artist: str | None, album: str | None, year: str | None = None
     ) -> list[tuple[int, dict]]:
         accepted: list[tuple[int, dict]] = []
         rejected = {"type": 0, "size": 0, "video": 0, "album": 0, "artist": 0, "query": 0, "discography": 0}
@@ -272,7 +249,8 @@ class MusicSearchService:
                 if not (in_name or in_path):
                     rejected["artist"] += 1
                     continue
-                score += 20 if in_name else 10
+                if MusicSearchService._artist_is_sure(item, artist, album, year):
+                    score += 20 if in_name else 10
             if not artist and not album and query and not query_matches(query, name, path):
                 rejected["query"] += 1
                 continue
@@ -283,7 +261,12 @@ class MusicSearchService:
         return accepted
 
     async def _build_results(
-        self, items: list[dict], query: str | None, artist: str | None, album: str | None = None
+        self,
+        items: list[dict],
+        query: str | None,
+        artist: str | None,
+        album: str | None = None,
+        year: str | None = None,
     ) -> list[SearchResult]:
         navigable: list[tuple[dict, str, str, str]] = []
         for item in items:
@@ -338,15 +321,28 @@ class MusicSearchService:
                     continue
             name = str(item.get("name") or "")
             shown_artist, shown_album = artist, album
-            if not shown_artist and query and starts_with_number(name):
+            if artist and not self._artist_is_sure(item, artist, album, year):
+                # Otro artista puede tener un álbum con ese título ("David Bowie/1977 - Low" al buscar
+                # "Low" de Low). Se entrega con el nombre de su carpeta superior, sin atribuirlo al
+                # artista pedido: Lidarr no lo descarga solo y sigue a la vista en la búsqueda manual.
+                parents = path_segments(path)[:-1]
+                named = bool(parents) and normalize_text(parents[-1]) not in GENERIC_MUSIC_DIRS
+                # Si la carpeta superior empieza por el artista ("Low Quality") o no hay ninguna que sirva, un
+                # texto neutro: con "Low (Low Remixes)" a secas, Lidarr volvería a leer "Low" y "Low".
+                if named and loose_words(parents[-1])[: len(loose_words(artist))] != loose_words(artist):
+                    shown_artist = parents[-1]
+                else:
+                    shown_artist = UNCONFIRMED_ARTIST
+                shown_album = None
+            elif not shown_artist and query and starts_with_number(name):
                 # "2010 - Álbum Artista": Lidarr tomaría el año como artista.
                 shown_artist, shown_album = split_query(query, name, path) or (None, None)
-            if not shown_artist:
+            if not artist and not shown_artist:
                 # Sin artista pedido (búsqueda libre), la carpeta superior suele serlo
                 # cuando el nombre del álbum no lo incluye ("Artista/Álbum"), salvo
                 # carpetas contenedoras genéricas ("Musica", "FLAC", "Downloads"...).
                 parents = path_segments(path)[:-1]
-                if parents and " - " not in name and normalize_text(parents[-1]) not in _GENERIC_PARENT_DIRS:
+                if parents and " - " not in name and normalize_text(parents[-1]) not in GENERIC_MUSIC_DIRS:
                     shown_artist = parents[-1]
             size = int(float(item.get("size", 0) or 0))
             identity = f"music:{cid}:{normalize_text(path or name)}:{size}"

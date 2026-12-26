@@ -50,10 +50,58 @@ _VIDEO_WORDS = frozenset(
     }
 )
 _DISCOGRAPHY_WORDS = frozenset({"discography", "discografia", "discographie", "anthology", "collection"})
+# Palabras que pueden acompañar al artista en su carpeta ("Low Discografia FLAC").
+_ARTIST_FOLDER_WORDS = _DISCOGRAPHY_WORDS | frozenset(
+    {
+        "albums", "discos", "completa", "complete", "flac", "mp3", "aac", "m4a", "alac", "lossless", "hires",
+        "band", "banda", "grupo", "us", "usa", "uk",
+    }
+)
 _CODEC_IN_NAME_RE = re.compile(
     r"\b(?:web)?flac(?:24)?\b|\balac\b|\bmp3\b|\baac\b|\bm4a\b|\bogg\b|\bvorbis\b|\bopus\b|\bwav\b|\bape\b"
     r"|\bwavpack\b|\bwma\b",
     re.I,
+)
+# Carpetas contenedoras que no dicen de quién es un álbum.
+GENERIC_MUSIC_DIRS = frozenset(
+    {
+        "music",
+        "musica",
+        "muzik",
+        "audio",
+        "flac",
+        "mp3",
+        "lossless",
+        "albums",
+        "album",
+        "discos",
+        "studio",
+        "artistas",
+        "artists",
+        "discografia",
+        "discografias",
+        "discography",
+        "bandas sonoras",
+        "soundtracks",
+        "soundtrack",
+        "ost",
+        "bso",
+        "conciertos",
+        "rock",
+        "metal",
+        "pop",
+        "jazz",
+        "redacted",
+        "downloads",
+        "descargas",
+        "share",
+        "shared",
+        "media",
+        "torrent",
+        "torrents",
+        "airdcpp",
+        "dc",
+    }
 )
 # Extensión -> etiqueta que el parser de calidad de Lidarr reconoce. Las etiquetas
 # que Lidarr solo detecta entre corchetes (APE, Opus) se añaden siempre así.
@@ -114,6 +162,9 @@ _ARTIST_SEPARATOR_RE = re.compile(r"\s+[-\u2013\u2014]\s+")
 _TRAILING_BRACKET_YEAR_RE = re.compile(r"\s*[\[(](?:19|20)\d{2}[\])]\s*$")
 _LEADING_PREFIX_NUM_RE = re.compile(r"^(?:[\[(]?(?:19|20)\d{2}[\])]?|\d{1,4}[.)]?)[ ._-]+")
 _ALBUM_ARTIST_GAP_RE = re.compile(r"^[\s._\-\u2013\u2014\u2026]*(?:the[\s._]+)?$", re.I)
+_BRACKETS_RE = re.compile(r"[\[({][^\])}]*[\])}]")
+_YEAR_RANGE_RE = re.compile(r"[\[(]?\b(?:19|20)\d{2}\s*[-\u2013]\s*(?:19|20)\d{2}\b[\])]?")
+_TRAILING_YEAR_RE = re.compile(r"\s(?:19|20)\d{2}$")
 _TRIBUTE_RE = re.compile(r"\btribute\b", re.I)
 
 
@@ -232,6 +283,47 @@ def _drop_artist_after_album(text: str, album: str, artist: str) -> str:
     return text if stop is None else text[: spans[len(phrase) - 1][1]] + text[spans[stop - 1][1] :]
 
 
+def is_self_titled(artist: str | None, album: str | None) -> bool:
+    """El álbum se llama como el artista ("Metallica" / "Metallica"): el título no prueba de quién es."""
+    return bool(artist and album) and _is_artist(album or "", artist or "")
+
+
+def self_titled_artist_confirmed(folder_name: str, path: str | None, artist: str, year: str | None = None) -> bool:
+    """Indica si algo aparte del título respalda que un álbum homónimo es del artista pedido.
+
+    Sirve que el nombre lleve al artista y al álbum ("Low - Low", "Low Low (1994)"), que una carpeta
+    superior sea la del artista o, si la carpeta de encima no dice nada ("Musica", "FLAC"), que el año
+    sea el pedido. "David Bowie/1977 - Low" no lo cumple para el grupo Low.
+    """
+    if split_artist_prefix(folder_name, artist) is not None:
+        return True
+    phrase = loose_words(artist)
+    # Sin paréntesis: en "Low (Low Remixes)" la repetición no es el artista.
+    words = [word for word in loose_words(_BRACKETS_RE.sub(" ", folder_name)) if word in phrase or not word.isdigit()]
+    if _find_phrase(words, phrase * 2) is not None:
+        return True
+    parents = path_segments(path)[:-1]
+    if any(_is_artist_folder(segment, artist) for segment in parents):
+        return True
+    return (
+        bool(year)
+        and year in normalize_text(folder_name).split()
+        and (not parents or normalize_text(parents[-1]) in GENERIC_MUSIC_DIRS or len(parents[-1]) == 1)
+    )
+
+
+def _is_artist_folder(segment: str, artist: str) -> bool:
+    """Carpeta del artista: "Low", "012. Low", "Low [FLAC]", "Low - Discografia". No "1977 - Low" ni "Low (1977)"."""
+    # Un año suelto es de un álbum; un periodo ("1994-2021"), de una discografía.
+    segment = _YEAR_RANGE_RE.sub(" ", segment)
+    head = _ARTIST_SEPARATOR_RE.split(_LEADING_INDEX_RE.sub("", segment.strip()), maxsplit=1)[0]
+    if _is_artist(head, artist):
+        return True
+    phrase, words = loose_words(artist), loose_words(head)
+    extra = words[len(phrase) :]
+    return words[: len(phrase)] == phrase and all(word in _ARTIST_FOLDER_WORDS for word in extra)
+
+
 def split_query(query: str, folder_name: str, path: str | None) -> tuple[str, str] | None:
     """Separa una búsqueda libre "Artista Álbum" en (artista, álbum), solo si la carpeta lo respalda sin dudas.
 
@@ -244,6 +336,12 @@ def split_query(query: str, folder_name: str, path: str | None) -> tuple[str, st
     for size in range(1, len(terms)):
         artist, album = " ".join(terms[:size]), " ".join(terms[size:])
         if album_match_position(album, folder_name, artist) is None:
+            continue
+        year = _TRAILING_YEAR_RE.search(album)
+        if year and is_self_titled(artist, album[: year.start()]):
+            # "Low Low 1994" (Lidarr añade el año si el álbum se llama como el artista).
+            if self_titled_artist_confirmed(folder_name, path, artist):
+                found.append((artist, album))
             continue
         in_name = _find_phrase(loose_words(folder_name), loose_words(artist)) is not None
         if in_name or any(_is_artist(segment, artist) for segment in parents):
