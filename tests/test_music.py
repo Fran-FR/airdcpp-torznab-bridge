@@ -96,6 +96,7 @@ def test_album_followed_by_its_artist_is_the_same_album():
     assert album_match_position("Featuring", "2010 - Featuring Norah", "Norah Jones") is None
     assert album_match_position("Ten", "1991 - Ten Pearl Jam Covers", "Pearl Jam") is None
     assert album_match_position("Duets", "2010 - Duets feat. Norah Jones", "Norah Jones") is None
+    assert album_match_position("Duets", "2010 - Duets & Norah Jones", "Norah Jones") is None
     assert album_match_position("Featuring", "2010 - VA Featuring Norah Jones", "Norah Jones") is None
     assert album_match_position("Featuring", "Tribute - Featuring Norah Jones", "Norah Jones") is None
 

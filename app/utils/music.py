@@ -113,6 +113,7 @@ def artist_matches(artist: str, folder_name: str, path: str | None) -> tuple[boo
 _ARTIST_SEPARATOR_RE = re.compile(r"\s+[-\u2013\u2014]\s+")
 _TRAILING_BRACKET_YEAR_RE = re.compile(r"\s*[\[(](?:19|20)\d{2}[\])]\s*$")
 _LEADING_PREFIX_NUM_RE = re.compile(r"^(?:[\[(]?(?:19|20)\d{2}[\])]?|\d{1,4}[.)]?)[ ._-]+")
+_ALBUM_ARTIST_GAP_RE = re.compile(r"^[\s._\-\u2013\u2014\u2026]*(?:the[\s._]+)?$", re.I)
 _TRIBUTE_RE = re.compile(r"\btribute\b", re.I)
 
 
@@ -215,7 +216,8 @@ def _artist_after(
     stop = end + len(phrase)
     if not phrase or words[end:stop] != phrase:
         return None
-    if any(bracket in text[spans[end - 1][1] : spans[end][0]] for bracket in "()[]{}"):
+    # Ni paréntesis ni "&", "and" o comas: "Duetos & Artista" es una colaboración, no "Álbum Artista".
+    if not _ALBUM_ARTIST_GAP_RE.match(text[spans[end - 1][1] : spans[end][0]]):
         return None
     return stop if _title_ends_at(text, words, spans, stop) else None
 
