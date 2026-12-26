@@ -35,6 +35,8 @@ from app.utils.music import (
     loose_words,
     path_segments,
     query_matches,
+    split_query,
+    starts_with_number,
 )
 from app.utils.text import normalize_text, strip_diacritics
 
@@ -165,7 +167,7 @@ class MusicSearchService:
 
         async def finish(accepted: dict[tuple[str, str], tuple[int, dict]]) -> list[SearchResult]:
             ranked = sorted(accepted.values(), key=lambda entry: (-entry[0], -int(float(entry[1].get("size", 0)))))
-            results = await self._build_results([item for _, item in ranked], query, artist)
+            results = await self._build_results([item for _, item in ranked], query, artist, album)
             await self.repository.save_releases(results)
             return results
 
@@ -280,7 +282,9 @@ class MusicSearchService:
         logger.info("Filtro de musica: raw=%d aceptados=%d descartados=%s", len(raw), len(accepted), rejected)
         return accepted
 
-    async def _build_results(self, items: list[dict], query: str | None, artist: str | None) -> list[SearchResult]:
+    async def _build_results(
+        self, items: list[dict], query: str | None, artist: str | None, album: str | None = None
+    ) -> list[SearchResult]:
         navigable: list[tuple[dict, str, str, str]] = []
         for item in items:
             users = item.get("users")
@@ -333,7 +337,10 @@ class MusicSearchService:
                     logger.info("Musica: descartada %r (contiene video)", item.get("name"))
                     continue
             name = str(item.get("name") or "")
-            shown_artist = artist
+            shown_artist, shown_album = artist, album
+            if not shown_artist and query and starts_with_number(name):
+                # "2010 - Álbum Artista": Lidarr tomaría el año como artista.
+                shown_artist, shown_album = split_query(query, name, path) or (None, None)
             if not shown_artist:
                 # Sin artista pedido (búsqueda libre), la carpeta superior suele serlo
                 # cuando el nombre del álbum no lo incluye ("Artista/Álbum"), salvo
@@ -347,7 +354,7 @@ class MusicSearchService:
             results.append(
                 SearchResult(
                     release_id=hashlib.sha1(identity.encode()).hexdigest(),
-                    name=display_name(name, shown_artist, codec),
+                    name=display_name(name, shown_artist, codec, shown_album),
                     size=size,
                     tth=item.get("tth") or None,
                     item_type="directory",

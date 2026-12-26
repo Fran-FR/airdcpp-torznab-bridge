@@ -113,6 +113,7 @@ def artist_matches(artist: str, folder_name: str, path: str | None) -> tuple[boo
 _ARTIST_SEPARATOR_RE = re.compile(r"\s+[-\u2013\u2014]\s+")
 _TRAILING_BRACKET_YEAR_RE = re.compile(r"\s*[\[(](?:19|20)\d{2}[\])]\s*$")
 _LEADING_PREFIX_NUM_RE = re.compile(r"^(?:[\[(]?(?:19|20)\d{2}[\])]?|\d{1,4}[.)]?)[ ._-]+")
+_ALBUM_ARTIST_GAP_RE = re.compile(r"^[\s._\-\u2013\u2014\u2026]*(?:the[\s._]+)?$", re.I)
 _TRIBUTE_RE = re.compile(r"\btribute\b", re.I)
 
 
@@ -158,16 +159,8 @@ def album_match_position(album: str, folder_name: str, artist: str | None) -> in
     if _TRIBUTE_RE.search(folder_name) and not _TRIBUTE_RE.search(album):
         return None
     remainder = split_artist_prefix(folder_name, artist)
-    lowered = (remainder if remainder is not None else folder_name).lower()
-    spans = [(match.group(0), match.start(), match.end()) for match in re.finditer(r"[^\W_]+", lowered)]
-    normalized = [normalize_text(word) for word, _, _ in spans]
-    words: list[str] = []
-    index_map: list[int] = []
-    for original_index, word in enumerate(normalized):
-        for part in word.split():
-            if part not in _LOOSE_STOPWORDS:
-                words.append(part)
-                index_map.append(original_index)
+    text = remainder if remainder is not None else folder_name
+    words, spans = _word_spans(text)
     artist_words = set(loose_words(artist or ""))
     size = len(phrase)
     for start in range(len(words) - size + 1):
@@ -185,18 +178,83 @@ def album_match_position(album: str, folder_name: str, artist: str | None) -> in
         ):
             continue
         end = start + size
-        if end >= len(words):
-            return start
-        between = lowered[spans[index_map[end - 1]][2] : spans[index_map[end]][1]]
-        following = words[end]
-        if (
-            any(opener in between for opener in "([{")
-            or " - " in between
-            or following in _ALBUM_BOUNDARY_WORDS
-            or _YEAR_RE.match(following)
-        ):
+        if _title_ends_at(text, words, spans, end) or _artist_after(text, words, spans, end, artist) is not None:
             return start
     return None
+
+
+def _word_spans(text: str) -> tuple[list[str], list[tuple[int, int]]]:
+    """Palabras significativas del texto, normalizadas, con su posición en él."""
+    words: list[str] = []
+    spans: list[tuple[int, int]] = []
+    for match in re.finditer(r"[^\W_]+", text):
+        for part in normalize_text(match.group(0)).split():
+            if part not in _LOOSE_STOPWORDS:
+                words.append(part)
+                spans.append((match.start(), match.end()))
+    return words, spans
+
+
+def _title_ends_at(text: str, words: list[str], spans: list[tuple[int, int]], end: int) -> bool:
+    """Indica si el título puede acabar justo antes de la palabra ``end``."""
+    if end >= len(words):
+        return True
+    between = text[spans[end - 1][1] : spans[end][0]]
+    return (
+        any(opener in between for opener in "([{")
+        or " - " in between
+        or words[end] in _ALBUM_BOUNDARY_WORDS
+        or bool(_YEAR_RE.match(words[end]))
+    )
+
+
+def _artist_after(
+    text: str, words: list[str], spans: list[tuple[int, int]], end: int, artist: str | None
+) -> int | None:
+    """Palabra en la que acaba el artista si va entero justo detrás del título ("Álbum Artista (Album)")."""
+    phrase = loose_words(artist or "")
+    stop = end + len(phrase)
+    if not phrase or words[end:stop] != phrase:
+        return None
+    # Ni paréntesis ni "&", "and" o comas: "Duetos & Artista" es una colaboración, no "Álbum Artista".
+    if not _ALBUM_ARTIST_GAP_RE.match(text[spans[end - 1][1] : spans[end][0]]):
+        return None
+    return stop if _title_ends_at(text, words, spans, stop) else None
+
+
+def _drop_artist_after_album(text: str, album: str, artist: str) -> str:
+    """"Álbum Artista (Album)" -> "Álbum (Album)": Lidarr tomaría el artista como parte del título."""
+    phrase = loose_words(album)
+    words, spans = _word_spans(text)
+    if not phrase or words[: len(phrase)] != phrase:
+        return text
+    stop = _artist_after(text, words, spans, len(phrase), artist)
+    return text if stop is None else text[: spans[len(phrase) - 1][1]] + text[spans[stop - 1][1] :]
+
+
+def split_query(query: str, folder_name: str, path: str | None) -> tuple[str, str] | None:
+    """Separa una búsqueda libre "Artista Álbum" en (artista, álbum), solo si la carpeta lo respalda sin dudas.
+
+    El álbum debe ser el de la carpeta y el artista estar entero junto al título o ser una carpeta superior.
+    Si encajan varios repartos no se elige ninguno: mejor que Lidarr rechace el resultado a atribuirlo a otro.
+    """
+    terms = query.split()
+    parents = path_segments(path)[:-1]
+    found: list[tuple[str, str]] = []
+    for size in range(1, len(terms)):
+        artist, album = " ".join(terms[:size]), " ".join(terms[size:])
+        if album_match_position(album, folder_name, artist) is None:
+            continue
+        in_name = _find_phrase(loose_words(folder_name), loose_words(artist)) is not None
+        if in_name or any(_is_artist(segment, artist) for segment in parents):
+            found.append((artist, album))
+    return found[0] if len(found) == 1 else None
+
+
+def starts_with_number(name: str) -> bool:
+    """El primer bloque ("2010 - …") es un año o un número: Lidarr lo tomaría por el artista."""
+    parts = _ARTIST_SEPARATOR_RE.split(name.strip(), maxsplit=1)
+    return len(parts) == 2 and bool(_NUMBER_PART_RE.match(parts[0]))
 
 
 def query_matches(query: str, folder_name: str, path: str | None) -> bool:
@@ -242,7 +300,7 @@ def _is_artist(value: str, artist: str) -> bool:
     return bool(phrase) and (words == phrase or "".join(words) == "".join(phrase))
 
 
-def display_name(folder_name: str, artist: str | None, codec: str | None) -> str:
+def display_name(folder_name: str, artist: str | None, codec: str | None, album: str | None = None) -> str:
     """Nombre que verá Lidarr: "Artista - Álbum (Año) [Códec]".
 
     Con artista conocido se quitan del principio los bloques separados por " - " que
@@ -280,6 +338,8 @@ def display_name(folder_name: str, artist: str | None, codec: str | None) -> str
         if rest_year:
             year = year or rest_year.group(1) or rest_year.group(2)
             rest = rest_year.group(3)
+        if album:
+            rest = _drop_artist_after_album(rest, album, artist)
         if year and year not in normalize_text(rest).split():
             bracket = rest.find(" [")
             rest = f"{rest[:bracket]} ({year}){rest[bracket:]}" if bracket > 0 else f"{rest} ({year})"
