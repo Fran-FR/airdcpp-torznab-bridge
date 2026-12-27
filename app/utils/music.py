@@ -28,6 +28,10 @@ _HEAD_YEAR_RE = re.compile(r"^[\[(]?((?:19|20)\d{2})[\])]?[ ._]+(\S.*)$")
 _REST_YEAR_RE = re.compile(
     r"^(?:[\[(]((?:19|20)\d{2})[\])][ ._-]*|((?:19|20)\d{2})(?:\.[ ]*|-(?!\d)|[ ]+(?=[A-Za-zÁÉÍÓÚáéíóúÑñ])))(\S.*)$"
 )
+# Fecha completa delante: "[2017.06.02] Artista - Álbum", "2017-06-02 - Álbum".
+_HEAD_DATE_RE = re.compile(
+    r"^[\[(]?((?:19|20)\d{2})([._-])(?:0[1-9]|1[0-2])\2(?:0[1-9]|[12]\d|3[01])(?!\d)[\])]?[\s._-]*"
+)
 _INVALID_NAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _PREFIX_DISC_RE = re.compile(r"^(?:cd\d*|disc\d*|disco\d*|lp\d*)$")
 
@@ -321,7 +325,7 @@ def is_other_album(folder_name: str, artist: str, year: str | None = None) -> bo
     """
     if album_match_position(artist, folder_name, artist) is None:
         return True
-    parts = _ARTIST_SEPARATOR_RE.split(folder_name.strip())
+    parts = _ARTIST_SEPARATOR_RE.split(_HEAD_DATE_RE.sub("", folder_name.strip()))
     while len(parts) > 1 and _NUMBER_PART_RE.match(parts[0].strip()):
         parts.pop(0)
     name = " - ".join(parts)
@@ -463,7 +467,18 @@ def display_name(folder_name: str, artist: str | None, codec: str | None, album:
                 name = scene_rest
         parts = _ARTIST_SEPARATOR_RE.split(name)
         year = None
+        # Si el disco pedido no lleva fecha en el título, la de la carpeta es la de publicación: solo vale el año.
+        drop_date = bool(album) and not _HEAD_DATE_RE.match(album or "")
         while len(parts) > 1:
+            date = _HEAD_DATE_RE.match(parts[0].strip())
+            if date:
+                if not drop_date:
+                    break
+                year = year or date.group(1)
+                parts[0] = parts[0].strip()[date.end() :]
+                if not parts[0]:
+                    parts.pop(0)
+                    continue
             head = _LEADING_INDEX_RE.sub("", parts[0].strip())
             head_year = _HEAD_YEAR_RE.match(head)
             if head_year:
@@ -482,8 +497,12 @@ def display_name(folder_name: str, artist: str | None, codec: str | None, album:
             else:
                 break
         rest = _LEADING_INDEX_RE.sub("", " - ".join(parts)) or " - ".join(parts)
-        rest_year = _REST_YEAR_RE.match(rest)
-        if rest_year:
+        date = _HEAD_DATE_RE.match(rest)
+        rest_year = None if date else _REST_YEAR_RE.match(rest)
+        if date and drop_date and rest[date.end() :]:
+            year = year or date.group(1)
+            rest = rest[date.end() :]
+        elif rest_year:
             year = year or rest_year.group(1) or rest_year.group(2)
             rest = rest_year.group(3)
         if album:
