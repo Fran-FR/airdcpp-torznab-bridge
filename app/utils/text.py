@@ -88,6 +88,19 @@ _EPISODE_X_MULTI_RE = re.compile(
     re.I,
 )
 
+_SERIES_NAME_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"s(\d{1,2})[ ._-]?ep?[ ._-]?\d{1,3}(?:(?:[ ._-]?ep?|-)\d{1,3})*"
+    r"|s(\d{2})"
+    r"|(?<!(?<!\d)\d\.)(\d{1,2})x(?!26[456])\d{2,3}(?:[x-]\d{2,3})*"
+    r"|(?:temporadas?|seasons?)[ ._-]*(\d{1,2})"
+    r"|(\d{1,2})[ ._-]*[ao]?[ ._-]*temporadas?"
+    r"|cap[ ._]*\d{3}"
+    r"|serie[ ._-]+completa|complete[ ._-]+series"
+    r")(?![a-z0-9])",
+    re.I,
+)
+
 _COMPACT_LANG_PAIR_RE = re.compile(r"\b(?:castellanoingles|espanolingles)\b")
 _TECHNICAL_AUDIO_RE = re.compile(
     r"^(?:ddp?\d?|eac3|ac3|dts|aac|opus|truehd|flac|atmos|mp3|mlp|pcm|lpcm"
@@ -436,6 +449,24 @@ def episode_markers(value: str) -> list[tuple[int, int]]:
                 return [(season, ep) for ep in range(first, end + 1)]
         return [(season, first)]
     return []
+
+
+def is_series_name(value: str, titles: list[str]) -> bool:
+    """El nombre es de un episodio o temporada de serie, no de una película.
+
+    Es más estricto que `episode_markers`: "4x4", "5x2", "5.1x264" o "Capítulo 1" son normales en películas.
+    No cuentan la temporada 0 (ahí van las películas de una serie) ni lo que ya está en el título pedido
+    ("Open Season 2").
+    """
+    own = [f" {normalize_text(title)} " for title in titles]
+    for match in _SERIES_NAME_RE.finditer(strip_diacritics(value or "")):
+        number = next((group for group in match.groups() if group), None)
+        if number is not None and int(number) == 0:
+            continue
+        marker = f" {normalize_text(match.group(0))} "
+        if not any(marker in title for title in own):
+            return True
+    return False
 
 
 def episode_marker(value: str) -> tuple[int, int] | None:
