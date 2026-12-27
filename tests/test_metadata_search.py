@@ -1,4 +1,5 @@
 import asyncio
+import re
 from typing import Any, cast
 
 import httpx
@@ -8,6 +9,7 @@ from app.models import SearchResult
 from app.services.cache import AsyncTTLCache
 from app.services.metadata import MediaMetadata, MetadataClient
 from app.services.search import SearchService
+from app.utils.text import strip_diacritics
 
 
 async def test_tmdb_metadata_is_optional_and_deduplicated():
@@ -343,6 +345,9 @@ async def test_tmdb_resolves_by_imdb_and_query_and_retries_after_failure():
             return httpx.Response(200, json={"movie_results": [{"id": 10865}]})
         if request.url.path == "/3/search/movie":
             calls["search"] += 1
+            if "primary_release_year" in request.url.params:
+                calls["search"] -= 1
+                return httpx.Response(200, json={"results": []})
             assert request.url.params["query"] == "Atlantis"
             assert request.url.params["year"] == "2001"
             return httpx.Response(200, json={"results": [{"id": 10865}]})
@@ -1002,6 +1007,137 @@ def test_movie_without_year_needs_id_or_long_title():
     assert _accepted(names, ["Wonder Woman 1984"], "2020", expected={"tmdb": "464052"}) == set(names[:2])
     names = ["The Matrix.mkv", "The Matrix (1999).mkv", "The Matrix {tmdbid-603}.mkv"]
     assert _accepted(names, ["The Matrix"], "1999", expected={"tmdb": "603"}) == set(names[1:])
+
+
+STEVE_JOBS = ["Steve Jobs: El hombre en la máquina", "Steve Jobs: The Man in the Machine"]
+
+
+def _movie_names(names, titles, year, roots, documentary=False, expected=None, path="", others=()):
+    results = [
+        SearchResult(release_id=n, name=n, size=8 * 1024**3, item_type="directory", source_path=f"{path}/{n}/")
+        for n in names
+    ]
+    metadata = MediaMetadata(
+        titles, year=year, foreign_roots=frozenset(roots), foreign_titles=frozenset(others), documentary=documentary
+    )
+    ranked = SearchService._filter_and_rank(
+        results, titles, year, None, None, expected_ids=expected, metadata=metadata
+    )
+    return {result.release_id for result in ranked}
+
+
+def test_short_title_of_a_better_known_movie_is_not_the_subtitled_one():
+    wrong = [
+        "Steve Jobs (2015) [BDRemux 1080p AVC] [DTS(es) DTS-HD(en) Subs(es,en)]",
+        "Steve.Jobs.2015.1080p.BluRay.x264",
+        "[Biopics] - Steve Jobs [2015]",
+        "2015 Steve Jobs [1080p]",
+    ]
+    right = [
+        "Steve Jobs - The Man in the Machine (2015) [1080p]",
+        "Steve Jobs. El hombre en la máquina (2015) [WEB-DL 1080p]",
+        "Steve Jobs (2015) The Man in the Machine [1080p]",
+        "Steve Jobs (2015) {tmdb-324308} [1080p]",
+    ]
+    ids = {"tmdb": "324308"}
+    assert _movie_names(wrong + right, STEVE_JOBS, "2015", {"steve jobs"}, expected=ids) == set(right)
+    # Sin otra película más conocida, la raíz con el año sigue valiendo.
+    assert _movie_names(wrong + right, STEVE_JOBS, "2015", set(), expected=ids) == set(wrong + right)
+    # La propia "Steve Jobs" no se ve afectada.
+    assert _movie_names(wrong[:2], ["Steve Jobs"], "2015", set()) == set(wrong[:2])
+
+
+def test_subtitled_movie_is_kept_when_the_folder_backs_it():
+    names = ["Steve Jobs (2015) [1080p]"]
+    assert _movie_names(names, STEVE_JOBS, "2015", {"steve jobs"}, path="/Cine/Steve Jobs The Man in the Machine") == {
+        *names
+    }
+    assert _movie_names(names, STEVE_JOBS, "2015", {"steve jobs"}, documentary=True, path="/Documentales") == {*names}
+    assert _movie_names(names, STEVE_JOBS, "2015", {"steve jobs"}, documentary=True, path="/Cine") == set()
+
+
+def test_sequels_of_the_same_year_are_told_apart_by_the_subtitle():
+    cases = [
+        (["Death Note: El último nombre", "Death Note: The Last Name"], "2006", "death note", "Death Note"),
+        (["Sayen: La ruta seca", "Sayen: Desert Road"], "2023", "sayen", "Sayen"),
+    ]
+    for titles, year, root, first in cases:
+        names = [title.replace(":", separator) for title in titles for separator in (" -", ".", "")]
+        right = {f"{name} ({year}) [1080p]" for name in names}
+        wrong = f"{first} ({year}) [1080p]"
+        assert _movie_names([*right, wrong], titles, year, {root}) == right
+        # Al pedir la primera, el nombre corto es su título entero y los largos son la otra.
+        others = {" ".join(re.findall(r"\w+", strip_diacritics(title).lower())) for title in titles}
+        assert _movie_names([*right, wrong], [first], year, set(), others=others) == {wrong}
+
+
+def test_subtitle_translated_in_another_way_is_kept():
+    names = ["Steve Jobs - El hombre de la máquina (2015) [1080p]"]
+    assert _movie_names(names, STEVE_JOBS[1:], "2015", {"steve jobs"}) == {*names}
+
+
+async def test_foreign_roots_come_from_a_better_known_movie_of_the_same_year():
+    movies = {
+        "324308": ("Steve Jobs: The Man in the Machine", "2015", 265, [{"id": 99}]),
+        "10865": ("Atlantis: The Lost Empire", "2001", 5377, []),
+        "321697": ("Steve Jobs", "2015", 4564, []),
+        "850880": ("Sayen: La ruta seca", "2023", 150, []),
+    }
+    status = {"search": 200}
+    searches = []
+
+    def handler(request: httpx.Request):
+        if request.url.path == "/3/search/movie":
+            searches.append((request.url.params["query"], request.url.params["primary_release_year"]))
+            if status["search"] != 200:
+                return httpx.Response(status["search"])
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"id": 321697, "title": "Steve Jobs", "original_title": "Steve Jobs", "vote_count": 4564},
+                        {"id": 324308, "title": "Steve Jobs: The Man in the Machine", "vote_count": 265},
+                        {"id": 850871, "title": "Sayen", "original_title": "Sayen", "vote_count": 137},
+                        {"id": 9, "title": "Steve Jobs: Extended Edition", "vote_count": 900},
+                        {"id": 7, "title": "Atlantis", "original_title": "Atlantis", "vote_count": 12},
+                        {"id": 8, "title": "Hearts in Atlantis", "original_title": None, "vote_count": 99999},
+                    ]
+                },
+            )
+        title, year, votes, genres = movies[request.url.path.rsplit("/", 1)[-1]]
+        return httpx.Response(
+            200,
+            json={"title": title, "original_title": title, "release_date": f"{year}-08-07", "vote_count": votes,
+                  "genres": genres},
+        )
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = MetadataClient(http, "secreta", failure_cache_ttl=0)
+    jobs = await client.details(None, tmdb_id="324308", media_type="movie")
+    assert jobs.foreign_roots == {"steve jobs"}
+    assert jobs.documentary
+    # Una homónima menos conocida no quita "Atlantis (2001)".
+    assert (await client.details(None, tmdb_id="10865", media_type="movie")).foreign_roots == frozenset()
+    assert searches[:2] == [("Steve Jobs", "2015"), ("Steve Jobs The Man in the Machine", "2015")]
+    assert searches[2:] == [("Atlantis", "2001"), ("Atlantis The Lost Empire", "2001")]
+    # Basta con que sea conocida; no tiene que superar en votos a la pedida.
+    assert (await client.details(None, tmdb_id="850880", media_type="movie")).foreign_roots == {"sayen"}
+    # Y al revés: al pedir "Steve Jobs", el documental es la otra.
+    film = await client.details(None, tmdb_id="321697", media_type="movie")
+    assert (film.foreign_roots, film.foreign_titles) == (frozenset(), {"steve jobs the man in the machine"})
+    status["search"] = 503
+    failed = await client.details("Steve Jobs", tmdb_id="324308", media_type="movie")
+    assert failed.foreign_roots == frozenset()
+    assert "Steve Jobs: The Man in the Machine" in failed.titles
+    await http.aclose()
+
+
+async def test_tmdb_key_is_not_logged(caplog):
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+    await MetadataClient(http, "secreta").details(None, tmdb_id="1", media_type="movie")
+    assert "HTTP 503" in caplog.text
+    assert "secreta" not in "".join(r.getMessage() for r in caplog.records if r.name.startswith("app"))
+    await http.aclose()
 
 
 def test_discarded_names_are_logged(caplog):
