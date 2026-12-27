@@ -323,6 +323,7 @@ async def test_doubtful_self_titled_goes_last_and_does_not_stop_the_search(tmp_p
 
 LABEL = " [WEB FLAC][Dua Lipa Limited][825646480395]"
 DUA_LIPA = [
+    "[2017.06.02] Dua Lipa - Dua Lipa (FLAC)",
     "2017 - Dua Lipa",
     "Dua Lipa (2017)",
     "Dua Lipa - Dua Lipa (Complete Edition 2018)",
@@ -339,6 +340,7 @@ OTHER_DUA_LIPA = [
     ("2016 - Dua Lipa - New Love (Remixes)", "Dua Lipa - New Love (Remixes) (2016)"),
     ("2016 - Dua Lipa - Last Dance (Remixes)", "Dua Lipa - Last Dance (Remixes) (2016)"),
     ("2017 - Dua Lipa - Thinking 'Bout You (Decco Remix)", "Dua Lipa - Thinking 'Bout You (Decco Remix) (2017)"),
+    ("[2016.09.30] Dua Lipa - New Love (Remixes)", "[2016.09.30] Dua Lipa - New Love (Remixes)"),
     ("01 - Dua Lipa - 2016 - New Love (Remixes)", "Dua Lipa - 2016 - New Love (Remixes)"),
     ("Dua Lipa (2016) New Love (Remixes)", "Dua Lipa (2016) New Love (Remixes)"),
 ]
@@ -391,6 +393,25 @@ def test_year_reaches_the_music_service(tmp_path, monkeypatch):
         monkeypatch.setattr(app.state.music_service, "search", search)
         client.get("/torznab/api", params={"t": "music", "artist": "Low", "album": "Low", "year": "1994"})
     assert received == [(None, "Low", "Low", "1994")]
+
+
+@pytest.mark.parametrize(
+    ("folder", "artist", "album", "expected"),
+    [
+        ("[2017.06.02] Dua Lipa - Dua Lipa (FLAC)", "Dua Lipa", "Dua Lipa", "Dua Lipa - Dua Lipa (FLAC) (2017)"),
+        ("[2017.06.02] Dua Lipa", "Dua Lipa", "Dua Lipa", "Dua Lipa - Dua Lipa (2017)"),
+        ("(2020-03-27) Future Nostalgia", "Dua Lipa", "Future Nostalgia", "Dua Lipa - Future Nostalgia (2020)"),
+        ("1994.02.18 - Low - I Could Live in Hope", "Low", "I Could Live in Hope", "Low - I Could Live in Hope (1994)"),
+        ("Low - 2020.03.27 - Trust", "Low", "Trust", "Low - Trust (2020)"),
+        ("[2014.10.27] Taylor Swift - 1989", "Taylor Swift", "1989", "Taylor Swift - 1989 (2014)"),
+        # La fecha forma parte del título, o no se sabe qué disco es: se deja entera.
+        ("1977.05.08 Barton Hall", "Grateful Dead", "1977.05.08 Barton Hall", "Grateful Dead - 1977.05.08 Barton Hall"),
+        ("1977.05.08 - Barton Hall", "Grateful Dead", None, "Grateful Dead - 1977.05.08 - Barton Hall"),
+        ("1986.Master of Puppets", "Metallica", "Master of Puppets", "Metallica - Master of Puppets (1986)"),
+    ],
+)
+def test_release_date_before_the_name_is_not_cut(folder, artist, album, expected):
+    assert display_name(folder, artist, None, album) == expected
 
 
 # --- API
