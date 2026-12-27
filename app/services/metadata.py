@@ -7,11 +7,31 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from app.utils.text import clean_search_pattern, has_latin_script, normalize_text, title_roots
+
 logger = logging.getLogger(__name__)
 SONARR_METADATA_URL = "https://skyhook.sonarr.tv/v1/tvdb/shows/en"
 _YEAR_IN_QUERY_RE = re.compile(r"(?:\s|\()(\d{4})(?:\)|$)")
 _TRAILING_YEAR_RE = re.compile(r"\s*\(?\d{4}\)?\s*$")
+_DOCUMENTARY_GENRE = 99
+# Otra película con el mismo título corto cuenta si es conocida: 10 votos y la décima parte que la pedida.
+_MIN_HOMONYM_VOTES = 10
+_HOMONYM_VOTES_RATIO = 10
+# Fichas que son otra edición de la misma película ("Título: Extended Edition"), no otra película.
+_EDITION_WORDS = frozenset(
+    {
+        "extended", "extendida", "director", "directors", "special", "especial", "edition", "edicion", "remastered",
+        "remasterizada", "imax", "unrated", "cut", "version", "theatrical", "final", "redux", "3d",
+    }
+)
 _DISAMBIGUATED_TITLE_RE = re.compile(r"\((?:(?:19|20)\d{2}|US|UK|AU|CA|ES)\)\s*$", re.I)
+
+
+def _failure(exc: Exception) -> str:
+    """Motivo del fallo sin la dirección, que en TMDB lleva la clave."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
 
 
 @dataclass
@@ -24,6 +44,12 @@ class MediaMetadata:
     tmdb_id: str | None = None
     canonical_title: str | None = None
     air_dates: dict[int, dict[int, str]] = field(default_factory=dict)
+    votes: int = 0
+    documentary: bool = False
+    # Otras películas del mismo año. Raíces: al pedir "Steve Jobs: The Man in the Machine" (2015), "Steve Jobs" es
+    # otra. Títulos: al pedir "Steve Jobs", la otra es "Steve Jobs: The Man in the Machine".
+    foreign_roots: frozenset[str] = frozenset()
+    foreign_titles: frozenset[str] = frozenset()
 
     @property
     def shares_title(self) -> bool:
@@ -124,6 +150,13 @@ class MetadataClient:
             had_error = tvmaze_failed
             found.extend(tvmaze_titles)
 
+        if tmdb.tmdb_id and media_type != "tv":
+            query_year = _YEAR_IN_QUERY_RE.search(query or "")
+            tmdb.foreign_roots, tmdb.foreign_titles, homonyms_failed = await self._tmdb_homonyms(
+                tmdb, query_year.group(1) if query_year else tmdb.year
+            )
+            had_error = had_error or homonyms_failed
+
         # El título canónico de SkyHook se añade al final para mantener el título español
         # de TMDB primero al buscar en hubs hispanohablantes, sin volcar alias ruidosos.
         if sonarr.canonical_title:
@@ -144,6 +177,10 @@ class MetadataClient:
             tmdb.tmdb_id or tmdb_id,
             canonical,
             sonarr.air_dates,
+            tmdb.votes,
+            tmdb.documentary,
+            tmdb.foreign_roots,
+            tmdb.foreign_titles,
         )
         ttl = self.failure_cache_ttl if had_error else self.cache_ttl
         if ttl > 0:
@@ -233,12 +270,70 @@ class MetadataClient:
                     data.get("original_language"),
                     resolved_year,
                     str(item_id),
+                    votes=int(data.get("vote_count") or 0),
+                    documentary=any(genre.get("id") == _DOCUMENTARY_GENRE for genre in data.get("genres") or ()),
                 ),
                 False,
             )
         except (httpx.HTTPError, KeyError, ValueError) as exc:
-            logger.warning("No se pudieron obtener metadatos de TMDB: %s", exc)
+            logger.warning("No se pudieron obtener metadatos de TMDB: %s", _failure(exc))
             return MediaMetadata(), True
+
+    async def _tmdb_homonyms(
+        self, movie: MediaMetadata, year: str | None
+    ) -> tuple[frozenset[str], frozenset[str], bool]:
+        """Otras películas del mismo año con las que se confunde el título: (raíces ajenas, títulos ajenos, fallo)."""
+        titles = [title for title in movie.titles if has_latin_script(title)]
+        if not year or not titles:
+            return frozenset(), frozenset(), False
+        full = {normalize_text(clean_search_pattern(title)): clean_search_pattern(title) for title in titles}
+        roots = {normalize_text(root): root for root in title_roots(titles, year)}
+        roots = {key: root for key, root in roots.items() if key not in full}
+        foreign_roots: set[str] = set()
+        foreign_titles: set[str] = set()
+
+        async def same_year(query: str) -> list[dict]:
+            response = await self.client.get(
+                "https://api.themoviedb.org/3/search/movie",
+                params={
+                    "api_key": self.tmdb_api_key,
+                    "query": query,
+                    "language": "es-ES",
+                    "primary_release_year": year,
+                },
+            )
+            response.raise_for_status()
+            return response.json().get("results") or []
+
+        try:
+            found = await asyncio.gather(*(same_year(query) for query in [*roots.values(), *full.values()] if query))
+            for other in (entry for entries in found for entry in entries):
+                if str(other.get("id")) == movie.tmdb_id:
+                    continue
+                votes = int(other.get("vote_count") or 0)
+                known = votes >= _MIN_HOMONYM_VOTES and votes * _HOMONYM_VOTES_RATIO >= movie.votes
+                for key in ("title", "original_title"):
+                    name = normalize_text(clean_search_pattern(str(other.get(key) or "")))
+                    if name in roots and known:
+                        foreign_roots.add(name)
+                    elif name not in full and any(
+                        name.startswith(f"{title} ") and name[len(title) :].split()[0] not in _EDITION_WORDS
+                        for title in full
+                        if title
+                    ):
+                        foreign_titles.add(name)
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+            # Sin este dato se acepta todo, como siempre.
+            logger.warning("No se pudieron comprobar en TMDB los títulos parecidos: %s", _failure(exc))
+            return frozenset(), frozenset(), True
+        if foreign_roots or foreign_titles:
+            logger.info(
+                "Otras películas de %s: título corto=%s título más largo=%s",
+                year,
+                sorted(foreign_roots),
+                sorted(foreign_titles),
+            )
+        return frozenset(foreign_roots), frozenset(foreign_titles), False
 
     async def _tvmaze_titles(self, imdb_id: str | None, tvdb_id: str | None) -> tuple[list[str], str | None, bool]:
         try:

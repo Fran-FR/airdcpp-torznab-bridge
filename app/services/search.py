@@ -2,6 +2,7 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Iterable
 from datetime import UTC, datetime
 
 from app.config import Settings
@@ -91,6 +92,7 @@ _LANGUAGE_NAMES = {
 # Con tres o más palabras el título completo identifica la película aunque el nombre no lleve año.
 _MIN_WORDS_WITHOUT_YEAR = 3
 _REJECTED_SAMPLE = 10
+_DOCUMENTARY_WORDS = frozenset({"documental", "documentales", "documentary", "documentaries"})
 logger = logging.getLogger(__name__)
 
 
@@ -320,6 +322,33 @@ class SearchService:
         return None
 
     @staticmethod
+    def _is_other_movie(result: SearchResult, full_aliases: list[str], metadata: MediaMetadata | None) -> bool:
+        """El nombre es el título exacto de otra película del mismo año y nada indica que sea la pedida."""
+        if not metadata or not (metadata.foreign_roots or metadata.foreign_titles):
+            return False
+        name = normalize_text(SearchService._strip_leading_bracket_prefix(result.name)).split()
+        starts = (name, name[1:]) if name and name[0].isdigit() else (name,)
+
+        def is_called(titles: Iterable[str]) -> bool:
+            # Con otras palabras detrás ("Steve Jobs El hombre de la máquina") ya no es el título de la otra.
+            return any(
+                start[: len(title)] == title
+                and (len(start) == len(title) or bool(_TITLE_BOUNDARY_RE.fullmatch(start[len(title)])))
+                for start in starts
+                for title in map(str.split, titles)
+            )
+
+        if is_called(metadata.foreign_titles):
+            return True
+        if not is_called(metadata.foreign_roots):
+            return False
+        words = set(normalize_text(f"{result.name} {result.source_path or ''}").split())
+        # El subtítulo puede ir tras el año o en la carpeta: "Steve Jobs (2015) The Man in the Machine".
+        if any(set(alias.split()) <= words for alias in full_aliases if alias not in metadata.foreign_roots):
+            return False
+        return not (metadata.documentary and words & _DOCUMENTARY_WORDS)
+
+    @staticmethod
     def _tv_root_conflicts(
         name: str, phrases: list[tuple[list[str], bool]], tv_first_air_year: str | None, id_matched: bool
     ) -> bool:
@@ -493,6 +522,7 @@ class SearchService:
             "type": 0,
             "title": 0,
             "year": 0,
+            "homonym": 0,
             "sequel": 0,
             "episode": 0,
             "external_id": 0,
@@ -657,6 +687,13 @@ class SearchService:
                 if not year_ok:
                     reject("year", result)
                     continue
+            if (
+                media_type == "movie"
+                and not id_matched
+                and SearchService._is_other_movie(result, full_aliases, metadata)
+            ):
+                reject("homonym", result)
+                continue
             if media_type == "tv" and SearchService._tv_root_conflicts(
                 result.name, phrases, tv_first_air_year, id_matched
             ):
