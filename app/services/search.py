@@ -19,6 +19,7 @@ from app.utils.text import (
     detect_languages,
     episode_markers,
     format_arr_release_title,
+    is_series_name,
     normalize_text,
     search_variants,
     strip_diacritics,
@@ -525,6 +526,7 @@ class SearchService:
             "homonym": 0,
             "sequel": 0,
             "episode": 0,
+            "series": 0,
             "external_id": 0,
             "extras": 0,
         }
@@ -687,6 +689,10 @@ class SearchService:
                 if not year_ok:
                     reject("year", result)
                     continue
+            # Radarr no mira si es un episodio: lo acepta por el identificador con el que se entrega.
+            if media_type == "movie" and not id_matched and is_series_name(result.name, titles):
+                reject("series", result)
+                continue
             if (
                 media_type == "movie"
                 and not id_matched

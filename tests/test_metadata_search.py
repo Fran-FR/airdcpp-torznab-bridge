@@ -1231,3 +1231,44 @@ async def test_quiet_variant_lets_the_next_one_start_without_changing_the_result
     assert len(results) == 2
     assert len(started) == 2
     assert cancelled == started[1:]
+
+
+def test_series_episodes_and_seasons_are_not_movies():
+    titles = ["Death Note: El último nombre", "Death Note: The Last Name", "Death Note"]
+    wrong = [
+        "Death Note (2006) - S01E01 - Renacimiento [BluRay 1080p].mkv",
+        "Death Note (2006) - s01 e02.mkv",
+        "Death Note 01x01 Renacimiento (2006).mkv",
+        "Death.Note.1x05.2006.1080p.mkv",
+        "Death Note (2006) S01E01-E02.mkv",
+        "Death Note (2006) S01 [1080p]",
+        "Death Note (2006) Temporada 1 [1080p]",
+        "Death Note (2006) 1ª Temporada",
+        "Death Note (2006) [Cap.101]",
+        "Death Note (2006) Serie completa",
+    ]
+    right = [
+        "Death Note (2006) [BDRip 1080p][DTS 5.1x264].mkv",
+        "Death Note El último nombre (2006) 1920x1080 AC3 5.1 x264.mkv",
+        "Death Note The Last Name (2006) [HEVC x265 10bits].mkv",
+        "Death Note (2006) S00E01 [1080p].mkv",
+        "Death Note (2006) Parte 2.mkv",
+    ]
+    assert _accepted(wrong + right, titles, "2006") == set(right)
+    declared = "Death Note (2006) {tmdb-16140} S01E01.mkv"
+    assert _accepted([declared], titles, "2006", expected={"tmdb": "16140"}) == {declared}
+    assert _accepted(["Melania Rea (2026) - S01E01 - El sueño [WEBDL-1080p].mkv"], ["Melania"], "2026") == set()
+
+
+def test_movies_whose_title_looks_like_a_season_or_episode_are_kept():
+    for name, titles, year in (
+        ("Open Season 2 (2008) 1080p.mkv", ["Colegas en el bosque 2", "Open Season 2"], "2008"),
+        ("4x4 (2019) 1080p.mkv", ["4x4"], "2019"),
+        ("5x2 (2004) 1080p.mkv", ["5x2 (Cinco veces dos)", "5x2"], "2004"),
+        ("It Capítulo 1 (2017) 1080p.mkv", ["It", "It: Capítulo 1"], "2017"),
+    ):
+        assert _accepted([name], titles, year) == {name}
+    # Una búsqueda de texto que ya pide el episodio lo sigue encontrando.
+    assert _accepted(["Death Note S01E01.mkv"], ["Death Note S01E01"]) == {"Death Note S01E01.mkv"}
+    # En series no cambia nada.
+    assert _accepted(["Death Note S01 1080p"], ["Death Note"], season=1, media_type="tv") == {"Death Note S01 1080p"}
