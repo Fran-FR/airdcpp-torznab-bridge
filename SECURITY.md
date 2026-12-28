@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes are provided for the latest published v2 beta. The legacy v1 branch is preserved for rollback but is not supported for security fixes.
+Security fixes are provided for the latest published v2 release. The legacy v1 branch is preserved for rollback but is not supported for security fixes.
 
 ## Deployment
 

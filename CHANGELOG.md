@@ -4,6 +4,8 @@ All notable changes are documented here. This project follows semantic versionin
 
 ## [Unreleased]
 
+Changes of this fork on top of 2.2.1. The image that includes each one is listed in [docs/es/FORK.md](docs/es/FORK.md).
+
 ### Fixed
 
 - TV results whose premiere year follows the title without brackets (`Genesis.2021.S01`) are rejected when it belongs to another series, instead of being renamed to the requested one.
