@@ -31,6 +31,7 @@ MIN_VIDEO_SIZE = 50 * 1024 * 1024
 MIN_MOVIE_DIRECTORY_SIZE = 300 * 1024 * 1024
 MIN_SEASON_DIRECTORY_SIZE = 200 * 1024 * 1024
 _AIR_DATE_MARGIN_SECONDS = 30 * 24 * 3600
+_HOME_RELEASE_MARGIN_SECONDS = 7 * 24 * 3600
 _YEAR_IN_QUERY_RE = re.compile(r"(?:\s|\()(\d{4})(?:\)|$)")
 _YEAR_TOKEN_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _BRACKETED_YEAR_RE = re.compile(r"[\[(]((?:19|20)\d{2})[\])]")
@@ -43,6 +44,10 @@ _EXTRAS_RE = re.compile(
     re.I,
 )
 _AUDIO_RELEASE_RE = re.compile(r"\b(?:ost|bso|soundtrack|flac|mp3|alac|wav|ape|lossless|320kbps)\b", re.I)
+_HOME_SOURCE_RE = re.compile(
+    r"\b(?:web[ ._-]?dl|web[ ._-]?rip|blu[ ._-]?ray|bd[ ._-]?rip|br[ ._-]?rip|bd[ ._-]?remux|uhd[ ._-]?remux|remux)",
+    re.I,
+)
 _BLOCK_OPENERS = ("(", "[", "{")
 _TITLE_BOUNDARY_RE = re.compile(
     r"^(?:"
@@ -279,12 +284,14 @@ class SearchService:
         return text
 
     @staticmethod
-    def _build_phrases(titles: list[str], year: str | None) -> tuple[list[str], list[tuple[list[str], bool]]]:
+    def _build_phrases(
+        titles: list[str], year: str | None, *, movie: bool = False
+    ) -> tuple[list[str], list[tuple[list[str], bool]]]:
         expanded_titles: list[str] = []
         for title in titles:
             expanded_titles.append(title)
             expanded_titles.extend(collapse_punctuation_variants(title))
-        raw_aliases = [normalize_text(clean_search_pattern(title)) for title in expanded_titles]
+        raw_aliases = [normalize_text(clean_search_pattern(title, keep_season=movie)) for title in expanded_titles]
         full_aliases: list[str] = []
         for alias in raw_aliases:
             if not alias:
@@ -309,6 +316,10 @@ class SearchService:
         full_aliases = list(dict.fromkeys(expanded_full))
         full_aliases_set = set(full_aliases)
         root_aliases = [normalize_text(root) for root in title_roots(expanded_titles, year)]
+        if movie:
+            # "… Part 1" puede llegar como "… Part I" o "… Parte 1": sin el número vale como raíz, con su año.
+            root_aliases.extend(normalize_text(clean_search_pattern(title)) for title in expanded_titles)
+            root_aliases = list(dict.fromkeys(root_aliases))
         root_aliases = [alias for alias in root_aliases if alias and alias not in full_aliases_set]
         phrases = [(alias.split(), True) for alias in full_aliases] + [(alias.split(), False) for alias in root_aliases]
         return full_aliases, phrases
@@ -330,11 +341,20 @@ class SearchService:
         name = normalize_text(SearchService._strip_leading_bracket_prefix(result.name)).split()
         starts = (name, name[1:]) if name and name[0].isdigit() else (name,)
 
+        # "Death Note 1" es la primera de la saga, salvo que el título pedido también lleve un 1.
+        first = frozenset({"1", "i"})
+        if any(first & set(alias.split()) for alias in full_aliases):
+            first = frozenset()
+
         def is_called(titles: Iterable[str]) -> bool:
             # Con otras palabras detrás ("Steve Jobs El hombre de la máquina") ya no es el título de la otra.
             return any(
                 start[: len(title)] == title
-                and (len(start) == len(title) or bool(_TITLE_BOUNDARY_RE.fullmatch(start[len(title)])))
+                and (
+                    len(start) == len(title)
+                    or start[len(title)] in first
+                    or bool(_TITLE_BOUNDARY_RE.fullmatch(start[len(title)]))
+                )
                 for start in starts
                 for title in map(str.split, titles)
             )
@@ -348,6 +368,25 @@ class SearchService:
         if any(set(alias.split()) <= words for alias in full_aliases if alias not in metadata.foreign_roots):
             return False
         return not (metadata.documentary and words & _DOCUMENTARY_WORDS)
+
+    @staticmethod
+    def _shared_before_release(result: SearchResult, year: str | None, metadata: MediaMetadata | None) -> bool:
+        """Copia digital o de disco compartida antes de que la película saliera así: es otra que se llama igual.
+
+        Solo si el nombre no lleva año ni identificador: las fechas de TMDB fallan a veces y se perderían copias buenas.
+        """
+        if not metadata or not metadata.home_release or not year or not year.isdigit() or result.published_at <= 0:
+            return False
+        if _YEAR_TOKEN_RE.search(result.name) or not _HOME_SOURCE_RE.search(result.name):
+            return False
+        # Una fecha anterior al año de estreno es del fichero mal fechado, no de otra película.
+        if datetime.fromtimestamp(result.published_at, UTC).year < int(year):
+            return False
+        try:
+            released = datetime.fromisoformat(metadata.home_release).replace(tzinfo=UTC).timestamp()
+        except ValueError:
+            return False
+        return result.published_at < released - _HOME_RELEASE_MARGIN_SECONDS
 
     @staticmethod
     def _tv_root_conflicts(
@@ -504,7 +543,7 @@ class SearchService:
         expected_ids: dict[str, str] | None = None,
         metadata: MediaMetadata | None = None,
     ) -> list[tuple[int, str, SearchResult]]:
-        full_aliases, phrases = SearchService._build_phrases(titles, year)
+        full_aliases, phrases = SearchService._build_phrases(titles, year, movie=media_type == "movie")
         alias_vocab = frozenset(tok for alias in full_aliases for tok in alias.split())
         _sequel_words = frozenset({"ii", "iii", "iv", "v", "vi", "two", "dos", "three", "tres"})
         title_has_sequel_num = any(
@@ -524,6 +563,7 @@ class SearchService:
             "title": 0,
             "year": 0,
             "homonym": 0,
+            "release_date": 0,
             "sequel": 0,
             "episode": 0,
             "series": 0,
@@ -699,6 +739,13 @@ class SearchService:
                 and SearchService._is_other_movie(result, full_aliases, metadata)
             ):
                 reject("homonym", result)
+                continue
+            if (
+                media_type == "movie"
+                and not id_matched
+                and SearchService._shared_before_release(result, year, metadata)
+            ):
+                reject("release_date", result)
                 continue
             if media_type == "tv" and SearchService._tv_root_conflicts(
                 result.name, phrases, tv_first_air_year, id_matched
