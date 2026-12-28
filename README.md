@@ -1,5 +1,7 @@
 # AirDC++ Torznab Bridge
 
+> **This is a fork** of [Antaneyes/airdcpp-torznab-bridge](https://github.com/Antaneyes/airdcpp-torznab-bridge), based on v2.2.1. What changes, which branch and image to use and how it is maintained: **[docs/es/FORK.md](docs/es/FORK.md)** (Spanish). The image named below is the original one and does not include these changes.
+
 [![CI](https://github.com/Antaneyes/airdcpp-torznab-bridge/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/Antaneyes/airdcpp-torznab-bridge/actions/workflows/docker-publish.yml)
 [![Release](https://img.shields.io/github/v/release/Antaneyes/airdcpp-torznab-bridge)](https://github.com/Antaneyes/airdcpp-torznab-bridge/releases)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
@@ -105,6 +107,8 @@ If containers share a Docker network, use the service name and internal port ins
 | `AIRDCPP_MAX_ACTIVE_SEARCHES` | no | `3` | Maximum searches queued or collecting results at once. AirDC++ still spaces what it sends to each hub |
 | `SEARCH_TIMEOUT` | no | `10` | Maximum seconds per search variant |
 | `DOWNLOAD_SEARCH_TIMEOUT` | no | `30` | Maximum seconds to locate a source or prepare a folder when starting a download |
+| `SEARCH_POLL_INTERVAL` | no | `1` | Seconds between two readings of the results of a search (0.1–10) |
+| `SEARCH_STABLE_CYCLES` | no | `2` | Consecutive readings without new results before a search is considered finished (1–10). Raise it if the hub answers late |
 | `SEARCH_CACHE_TTL` | no | `600` | Positive result cache lifetime |
 | `SEARCH_NEGATIVE_CACHE_TTL` | no | `300` | Empty result cache lifetime |
 | `SEARCH_CACHE_SIZE` | no | `256` | Maximum cached searches |

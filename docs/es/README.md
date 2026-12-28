@@ -1,5 +1,7 @@
 # AirDC++ Torznab Bridge v2
 
+> **Esto es un fork** basado en la v2.2.1. Qué cambia, qué rama e imagen usar y cómo se mantiene: **[FORK.md](FORK.md)**. La imagen que se nombra abajo es la original y no lleva estos cambios.
+
 Puente compatible con Torznab y con el subconjunto de la API de qBittorrent utilizado por Radarr y Sonarr. Permite buscar contenido en hubs de AirDC++, iniciar descargas y seguirlas desde Arr.
 
 > Usa este bridge únicamente dentro de una red de confianza y no lo expongas directamente a Internet.
@@ -89,6 +91,10 @@ Si `SAVE_PATH` no coincide con la ruta visible en Arr, crea un Remote Path Mappi
 - `PUBLIC_URL`: URL del bridge usada en enlaces de descarga.
 - `AIRDCPP_WEB_URL`: activa enlaces navegables a carpetas de AirDC++.
 - `COMPLETED_SEEDING`: con `false` (predeterminado) las descargas terminadas se anuncian como `pausedUP` con el ratio alcanzado, y Arr puede **moverlas** y retirarlas; con `true`, como `uploading`, y Arr copia o crea enlaces duros y las deja en AirDC++ (siguen compartidas).
+- `SEARCH_RESPONSE_DEADLINE`: segundos tras los que se responde con lo encontrado (85; Arr corta a los 100). La búsqueda sigue hasta el final y se guarda completa.
+- `SEARCH_STABLE_CYCLES`: lecturas seguidas sin resultados nuevos para dar por acabada una búsqueda (2). Subirlo si el hub contesta tarde.
+- `SEARCH_CACHE_TTL`, `SEARCH_NEGATIVE_CACHE_TTL`: segundos que se recuerda una búsqueda con resultados (600) y sin ellos (300).
+- `AIRDCPP_MAX_ACTIVE_SEARCHES`: búsquedas solapadas como máximo (3).
 - `MUSIC_ENABLED`, `MUSIC_INSPECT_MAX`: búsquedas de álbumes para Lidarr (desactivadas por defecto).
 - `ALLOW_FILE_DELETE`: permite borrar datos solo cuando Arr lo solicita expresamente; predeterminado `false`.
 - `ALLOW_INSECURE`: desactiva la autenticación; úsalo solo para pruebas en redes aisladas.
