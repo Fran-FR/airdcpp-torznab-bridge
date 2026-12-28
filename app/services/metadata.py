@@ -15,6 +15,8 @@ _YEAR_IN_QUERY_RE = re.compile(r"(?:\s|\()(\d{4})(?:\)|$)")
 _TRAILING_YEAR_RE = re.compile(r"\s*\(?\d{4}\)?\s*$")
 _DOCUMENTARY_GENRE = 99
 # Otra película con el mismo título corto cuenta si es conocida: 10 votos y la décima parte que la pedida.
+# Tipos de estreno de TMDB: digital, disco y televisión.
+_HOME_RELEASE_TYPES = frozenset({4, 5, 6})
 _MIN_HOMONYM_VOTES = 10
 _HOMONYM_VOTES_RATIO = 10
 # Fichas que son otra edición de la misma película ("Título: Extended Edition"), no otra película.
@@ -34,6 +36,17 @@ def _failure(exc: Exception) -> str:
     return type(exc).__name__
 
 
+def _home_release(data: dict) -> str | None:
+    countries = (data.get("release_dates") or {}).get("results") or []
+    dates = [
+        str(entry.get("release_date") or "")[:10]
+        for country in countries
+        for entry in country.get("release_dates") or []
+        if entry.get("type") in _HOME_RELEASE_TYPES
+    ]
+    return min((date for date in dates if date), default=None)
+
+
 @dataclass
 class MediaMetadata:
     titles: list[str] = field(default_factory=list)
@@ -50,6 +63,8 @@ class MediaMetadata:
     # otra. Títulos: al pedir "Steve Jobs", la otra es "Steve Jobs: The Man in the Machine".
     foreign_roots: frozenset[str] = frozenset()
     foreign_titles: frozenset[str] = frozenset()
+    # Primera salida en digital, disco o televisión de una película en cualquier país (AAAA-MM-DD).
+    home_release: str | None = None
 
     @property
     def shares_title(self) -> bool:
@@ -181,6 +196,7 @@ class MetadataClient:
             tmdb.documentary,
             tmdb.foreign_roots,
             tmdb.foreign_titles,
+            tmdb.home_release,
         )
         ttl = self.failure_cache_ttl if had_error else self.cache_ttl
         if ttl > 0:
@@ -245,7 +261,11 @@ class MetadataClient:
                 return MediaMetadata(), False
             response = await self.client.get(
                 f"https://api.themoviedb.org/3/{kind}/{item_id}",
-                params={"api_key": self.tmdb_api_key, "language": "es-ES", "append_to_response": "alternative_titles"},
+                params={
+                    "api_key": self.tmdb_api_key,
+                    "language": "es-ES",
+                    "append_to_response": "alternative_titles" + (",release_dates" if kind == "movie" else ""),
+                },
             )
             response.raise_for_status()
             data = response.json()
@@ -272,6 +292,7 @@ class MetadataClient:
                     str(item_id),
                     votes=int(data.get("vote_count") or 0),
                     documentary=any(genre.get("id") == _DOCUMENTARY_GENRE for genre in data.get("genres") or ()),
+                    home_release=_home_release(data),
                 ),
                 False,
             )
@@ -286,7 +307,8 @@ class MetadataClient:
         titles = [title for title in movie.titles if has_latin_script(title)]
         if not year or not titles:
             return frozenset(), frozenset(), False
-        full = {normalize_text(clean_search_pattern(title)): clean_search_pattern(title) for title in titles}
+        cleaned = [clean_search_pattern(title, keep_season=True) for title in titles]
+        full = {normalize_text(title): title for title in cleaned}
         roots = {normalize_text(root): root for root in title_roots(titles, year)}
         roots = {key: root for key, root in roots.items() if key not in full}
         foreign_roots: set[str] = set()
@@ -313,7 +335,7 @@ class MetadataClient:
                 votes = int(other.get("vote_count") or 0)
                 known = votes >= _MIN_HOMONYM_VOTES and votes * _HOMONYM_VOTES_RATIO >= movie.votes
                 for key in ("title", "original_title"):
-                    name = normalize_text(clean_search_pattern(str(other.get(key) or "")))
+                    name = normalize_text(clean_search_pattern(str(other.get(key) or ""), keep_season=True))
                     if name in roots and known:
                         foreign_roots.add(name)
                     elif name not in full and any(

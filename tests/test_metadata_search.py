@@ -1,5 +1,6 @@
 import asyncio
 import re
+from datetime import UTC, datetime
 from typing import Any, cast
 
 import httpx
@@ -1129,6 +1130,83 @@ async def test_foreign_roots_come_from_a_better_known_movie_of_the_same_year():
     failed = await client.details("Steve Jobs", tmdb_id="324308", media_type="movie")
     assert failed.foreign_roots == frozenset()
     assert "Steve Jobs: The Man in the Machine" in failed.titles
+    await http.aclose()
+
+
+def test_first_movie_of_the_saga_with_its_number_is_not_the_subtitled_one():
+    titles = ["Death Note: El último nombre", "Death Note: The Last Name"]
+    wrong = ["Death Note 1; (2006) [BDRip 1080p]", "Death Note I (2006)", "Death Note (2006) [1080p]"]
+    right = ["Death Note 2 El último nombre (2006)", "Death Note El último nombre (2006) [1080p]"]
+    kept = _movie_names(wrong + right, titles, "2006", {"death note"})
+    assert not kept & set(wrong)
+    assert right[1] in kept
+    # Al pedir la primera, el 1 sigue valiendo.
+    assert _movie_names(wrong, ["Death Note"], "2006", set(), others={"death note the last name"}) == set(wrong)
+    # Y si el título pedido ya lleva un 1, no es señal de otra.
+    names = ["Saga 1 (2006) [1080p]"]
+    assert _movie_names(names, ["Saga: Volumen 1"], "2006", {"saga"}) == set(names)
+
+
+def test_season_like_words_belong_to_the_movie_title():
+    names = ["T2 Trainspotting (2017) [BDRip 1080p]", "T2: Trainspotting (2017).mkv", "T2.Trainspotting.2017.1080p.mkv"]
+    others = ["Trainspotting (1996) [1080p].mkv", "T2 (1991).mkv", "Terminator 2 T2 (1991).mkv"]
+    assert _accepted(names + others, ["T2 Trainspotting", "T2: Trainspotting"], "2017") == set(names)
+    assert _accepted(["Open Season 2 (2008).mkv", "Open Water (2008).mkv"], ["Open Season 2"], "2008") == {
+        "Open Season 2 (2008).mkv"
+    }
+    part = "Harry Potter and the Deathly Hallows"
+    endings = ("Part 1 (2010)", "Part I (2010)", "(2010) Part 1", "1 (2010)")
+    names = [f"{part} {ending}.mkv" for ending in endings]
+    assert _accepted(names, [f"{part}: Part 1"], "2010") == set(names)
+
+
+def _dated(name, shared, home_release, *, expected=None):
+    result = SearchResult(
+        release_id=name,
+        name=name,
+        size=5 * 1024**3,
+        item_type="file",
+        source_path=f"/Cine 2026/{name}",
+        published_at=int(datetime.fromisoformat(shared).replace(tzinfo=UTC).timestamp()),
+    )
+    metadata = MediaMetadata(["Primetime"], year="2026", home_release=home_release)
+    return bool(
+        SearchService._filter_and_rank(
+            [result], ["Primetime"], "2026", None, None, expected_ids=expected, metadata=metadata
+        )
+    )
+
+
+def test_namesake_shared_before_the_home_release_is_rejected():
+    name = "Primetime [WEB-DL 1080p x264 EAC3 5.1][Dual][Subs].mkv"
+    assert not _dated(name, "2026-10-15", "2026-11-03")
+    # Desde unos días antes del estreno, sin fecha conocida o con el fichero mal fechado, no se puede saber.
+    assert _dated(name, "2026-10-30", "2026-11-03")
+    assert _dated(name, "2026-12-01", "2026-11-03")
+    assert _dated(name, "2026-10-15", None)
+    assert _dated(name, "2019-10-15", "2026-11-03")
+    # El año o el identificador en el nombre, o una copia de cine, bastan para no fiarse solo de la fecha.
+    assert _dated("Primetime (2026) [WEB-DL 1080p].mkv", "2026-10-15", "2026-11-03")
+    assert _dated("Primetime [WEB-DL] {tmdb-1375441}.mkv", "2026-10-15", "2026-11-03", expected={"tmdb": "1375441"})
+    assert _dated("Primetime [TS].mkv", "2026-10-15", "2026-11-03")
+
+
+async def test_home_release_is_the_first_one_outside_cinemas():
+    def handler(request: httpx.Request):
+        if request.url.path == "/3/search/movie":
+            return httpx.Response(200, json={"results": []})
+        assert request.url.params["append_to_response"] == "alternative_titles,release_dates"
+        days = [(3, "2026-09-23"), (4, "2026-11-10"), (5, "2027-01-26")]
+        dates = [{"type": kind, "release_date": f"{day}T00:00:00.000Z"} for kind, day in days]
+        spain = [{"type": 4, "release_date": "2026-11-03T00:00:00.000Z"}, {"type": 4, "release_date": ""}]
+        countries = [{"iso_3166_1": "US", "release_dates": dates}, {"iso_3166_1": "ES", "release_dates": spain}]
+        return httpx.Response(
+            200, json={"title": "Primetime", "release_date": "2026-09-23", "release_dates": {"results": countries}}
+        )
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    found = await MetadataClient(http, "key").details(None, tmdb_id="1375441", media_type="movie")
+    assert found.home_release == "2026-11-03"
     await http.aclose()
 
 

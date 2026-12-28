@@ -152,9 +152,11 @@ def normalize_text(value: str) -> str:
     return " ".join(_NON_WORD_RE.sub(" ", asciiish.lower()).split())
 
 
-def clean_search_pattern(value: str, max_words: int | None = None) -> str:
+def clean_search_pattern(value: str, max_words: int | None = None, *, keep_season: bool = False) -> str:
+    """Con `keep_season` conserva lo que parece una temporada: en una película es su título («T2 Trainspotting»)."""
     value = _BRACKETS_RE.sub(" ", value or "")
-    value = SEASON_RE.sub(" ", value)
+    if not keep_season:
+        value = SEASON_RE.sub(" ", value)
     words = _CLEAN_WORDS_RE.sub(" ", value).split()
     return " ".join(words[:max_words] if max_words else words)
 
