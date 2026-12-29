@@ -19,7 +19,8 @@ Changes of this fork on top of 2.2.1. The image that includes each one is listed
 - Episodes and seasons of a series (`Death Note (2006) - S01E01`, `Death Note 01x01`, `… Temporada 1`) are no longer offered as a movie of the same name and year. Radarr does not notice: it matches them by the ID they are delivered with. Names with the requested ID, season 0 and markers that belong to the requested title (`Open Season 2`) are still accepted.
 - Movie titles keep the words that look like a season (`T2 Trainspotting`, `Open Season 2`, `… Part 1`). `T2 Trainspotting` was never accepted.
 - `Death Note 1; (2006)` is no longer accepted as `Death Note: The Last Name` (2006): a `1` after the short title means the first movie, unless the requested title has one too.
-- Another movie with the same title and year is rejected when it can only be told apart by the date: a WEB-DL or Blu-ray copy whose name has neither year nor ID, shared more than 7 days before the first digital, physical or TV release known by TMDB (`Primetime`, 2026). It does not apply when the date is missing or earlier than the year of the movie.
+- Another movie with the same title and year is rejected when it can only be told apart by the date: a WEB-DL or Blu-ray copy whose name has neither year nor ID, shared more than 7 days before the first digital, physical or TV release known by TMDB (`Primetime`, 2026). An ID that is only in the folder does not count: the sharer's manager may have made the same mistake. It does not apply when the date is missing or earlier than the year of the movie.
+- Accepted movies are logged (`Aceptados pelicula=…`) with their original name, folder, share date and home release date.
 - TMDB errors no longer write the API key to the log.
 - External ID tags are also read in parentheses and as `tmdbid-`/`tvdbid-`/`imdbid-`.
 

@@ -373,7 +373,8 @@ class SearchService:
     def _shared_before_release(result: SearchResult, year: str | None, metadata: MediaMetadata | None) -> bool:
         """Copia digital o de disco compartida antes de que la película saliera así: es otra que se llama igual.
 
-        Solo si el nombre no lleva año ni identificador: las fechas de TMDB fallan a veces y se perderían copias buenas.
+        Solo si el nombre del fichero no lleva año ni identificador (la carpeta no cuenta): las fechas de TMDB
+        fallan a veces y se perderían copias buenas.
         """
         if not metadata or not metadata.home_release or not year or not year.isdigit() or result.published_at <= 0:
             return False
@@ -573,12 +574,19 @@ class SearchService:
 
         samples: dict[str, list[str]] = {}
 
+        def shared_on(result: SearchResult) -> str:
+            return str(datetime.fromtimestamp(result.published_at, UTC).date()) if result.published_at else "sin fecha"
+
         def reject(reason: str, result: SearchResult) -> None:
             rejected[reason] += 1
             sample = samples.setdefault(reason, [])
             if len(sample) < _REJECTED_SAMPLE:
-                shared = datetime.fromtimestamp(result.published_at, UTC).date() if result.published_at else "sin fecha"
-                sample.append(f"{result.name} ({shared})")
+                sample.append(f"{result.name} ({shared_on(result)})")
+
+        def describe(result: SearchResult) -> str:
+            path = (result.source_path or "").replace("\\", "/").rstrip("/")
+            folder = path.rsplit("/", 2)[-2] if path.count("/") > 1 else ""
+            return f"{result.name} ({shared_on(result)}) carpeta={folder!r}"
 
         for result in results:
             if result.item_type not in {"file", "directory", "bundle"}:
@@ -742,7 +750,8 @@ class SearchService:
                 continue
             if (
                 media_type == "movie"
-                and not id_matched
+                # El de la carpeta no basta: lo pone el gestor de quien comparte, que pudo confundirse igual.
+                and not SearchService._check_external_ids(result.name, expected_ids or {})[1]
                 and SearchService._shared_before_release(result, year, metadata)
             ):
                 reject("release_date", result)
@@ -785,6 +794,15 @@ class SearchService:
 
         for reason, sample in samples.items():
             logger.info("Descartes motivo=%s total=%d muestra=%r", reason, rejected[reason], sample)
+        if media_type == "movie" and accepted:
+            # Con el nombre original y la carpeta: el que se entrega ya lleva añadidos el año y el idioma.
+            logger.info(
+                "Aceptados pelicula=%s estreno_en_casa=%s total=%d muestra=%r",
+                year,
+                metadata.home_release if metadata else None,
+                len(accepted),
+                [describe(result) for _, _, result in accepted[:_REJECTED_SAMPLE]],
+            )
         logger.info("Filtro de relevancia: raw=%d aceptados=%d descartados=%s", len(results), len(accepted), rejected)
         return accepted
 
