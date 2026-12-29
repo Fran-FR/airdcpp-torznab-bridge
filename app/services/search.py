@@ -573,12 +573,19 @@ class SearchService:
 
         samples: dict[str, list[str]] = {}
 
+        def shared_on(result: SearchResult) -> str:
+            return str(datetime.fromtimestamp(result.published_at, UTC).date()) if result.published_at else "sin fecha"
+
         def reject(reason: str, result: SearchResult) -> None:
             rejected[reason] += 1
             sample = samples.setdefault(reason, [])
             if len(sample) < _REJECTED_SAMPLE:
-                shared = datetime.fromtimestamp(result.published_at, UTC).date() if result.published_at else "sin fecha"
-                sample.append(f"{result.name} ({shared})")
+                sample.append(f"{result.name} ({shared_on(result)})")
+
+        def describe(result: SearchResult) -> str:
+            path = (result.source_path or "").replace("\\", "/").rstrip("/")
+            folder = path.rsplit("/", 2)[-2] if path.count("/") > 1 else ""
+            return f"{result.name} ({shared_on(result)}) carpeta={folder!r}"
 
         for result in results:
             if result.item_type not in {"file", "directory", "bundle"}:
@@ -785,6 +792,15 @@ class SearchService:
 
         for reason, sample in samples.items():
             logger.info("Descartes motivo=%s total=%d muestra=%r", reason, rejected[reason], sample)
+        if media_type == "movie" and accepted:
+            # Con el nombre original y la carpeta: el que se entrega ya lleva añadidos el año y el idioma.
+            logger.info(
+                "Aceptados pelicula=%s estreno_en_casa=%s total=%d muestra=%r",
+                year,
+                metadata.home_release if metadata else None,
+                len(accepted),
+                [describe(result) for _, _, result in accepted[:_REJECTED_SAMPLE]],
+            )
         logger.info("Filtro de relevancia: raw=%d aceptados=%d descartados=%s", len(results), len(accepted), rejected)
         return accepted
 

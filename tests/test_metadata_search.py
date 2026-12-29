@@ -1224,6 +1224,13 @@ def test_discarded_names_are_logged(caplog):
     assert "motivo=year total=1 muestra=['Genesis.2021.S01.1080p (2026-12-11)']" in caplog.text
 
 
+def test_accepted_movies_are_logged_with_their_folder_and_home_release(caplog):
+    with caplog.at_level("INFO", logger="app.services.search"):
+        assert _dated("Primetime [WEB-DL].mkv", "2026-12-01", "2026-11-03")
+    sample = "Primetime [WEB-DL].mkv (2026-12-01) carpeta='Cine 2026'"
+    assert f"estreno_en_casa=2026-11-03 total=1 muestra=[{sample!r}]" in caplog.text
+
+
 def _variant_service(airdcpp, cache=None, **settings):
     class Metadata:
         async def details(self, query, *args):
