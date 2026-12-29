@@ -1160,13 +1160,13 @@ def test_season_like_words_belong_to_the_movie_title():
     assert _accepted(names, [f"{part}: Part 1"], "2010") == set(names)
 
 
-def _dated(name, shared, home_release, *, expected=None):
+def _dated(name, shared, home_release, *, expected=None, folder="Cine 2026"):
     result = SearchResult(
         release_id=name,
         name=name,
         size=5 * 1024**3,
         item_type="file",
-        source_path=f"/Cine 2026/{name}",
+        source_path=f"/{folder}/{name}",
         published_at=int(datetime.fromisoformat(shared).replace(tzinfo=UTC).timestamp()),
     )
     metadata = MediaMetadata(["Primetime"], year="2026", home_release=home_release)
@@ -1189,6 +1189,15 @@ def test_namesake_shared_before_the_home_release_is_rejected():
     assert _dated("Primetime (2026) [WEB-DL 1080p].mkv", "2026-10-15", "2026-11-03")
     assert _dated("Primetime [WEB-DL] {tmdb-1375441}.mkv", "2026-10-15", "2026-11-03", expected={"tmdb": "1375441"})
     assert _dated("Primetime [TS].mkv", "2026-10-15", "2026-11-03")
+
+
+def test_folder_identifier_does_not_vouch_for_a_namesake_shared_too_early():
+    folder, expected = "Peliculas/Primetime (2026) {tmdb-1375441}", {"tmdb": "1375441"}
+    name = "Primetime [WEB-DL 1080p x264 EAC3 5.1][Dual][Subs].mkv"
+    assert not _dated(name, "2026-10-15", "2026-11-03", expected=expected, folder=folder)
+    assert _dated(name, "2026-12-18", "2026-11-03", expected=expected, folder=folder)
+    good = "Primetime.2026.1080p.AMZN.WEB-DL.DDP5.1.Atmos.H.264-CHORTLE.mkv"
+    assert _dated(good, "2026-12-18", "2026-11-03", expected=expected)
 
 
 async def test_home_release_is_the_first_one_outside_cinemas():

@@ -373,7 +373,8 @@ class SearchService:
     def _shared_before_release(result: SearchResult, year: str | None, metadata: MediaMetadata | None) -> bool:
         """Copia digital o de disco compartida antes de que la película saliera así: es otra que se llama igual.
 
-        Solo si el nombre no lleva año ni identificador: las fechas de TMDB fallan a veces y se perderían copias buenas.
+        Solo si el nombre del fichero no lleva año ni identificador (la carpeta no cuenta): las fechas de TMDB
+        fallan a veces y se perderían copias buenas.
         """
         if not metadata or not metadata.home_release or not year or not year.isdigit() or result.published_at <= 0:
             return False
@@ -749,7 +750,8 @@ class SearchService:
                 continue
             if (
                 media_type == "movie"
-                and not id_matched
+                # El de la carpeta no basta: lo pone el gestor de quien comparte, que pudo confundirse igual.
+                and not SearchService._check_external_ids(result.name, expected_ids or {})[1]
                 and SearchService._shared_before_release(result, year, metadata)
             ):
                 reject("release_date", result)
